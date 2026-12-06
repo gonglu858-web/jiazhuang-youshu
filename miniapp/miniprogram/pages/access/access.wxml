@@ -1,31 +1,41 @@
 <view class="page">
-  <view class="title gap">微信身份与项目成员</view>
+  <view class="title gap">{{pilotMode ? '试点建档与成员准入' : '微信身份与项目成员'}}</view>
   <view wx:if="{{!testEntryAllowed}}" class="card">
-    <view class="subtitle">测试入口不可用</view>
+    <view class="subtitle">{{pilotMode ? '试点入口不可用' : '测试入口不可用'}}</view>
     <view class="small muted gap">{{testEntryMessage}}</view>
   </view>
   <block wx:if="{{testEntryAllowed}}">
     <view class="card">
-      <view class="badge">云端身份测试 · 仅虚构项目</view>
+      <view class="badge">{{pilotMode ? '仅开放建档与成员准入' : '云端身份测试 · 仅虚构项目'}}</view>
       <view class="title gap">微信身份与项目成员</view>
       <view class="small muted gap">此页使用当前微信账号。首页的“试用身份”只控制本地示例，不能改变这里的云端权限。</view>
-      <button class="secondary" bindtap="checkTransaction" loading="{{busy}}" disabled="{{busy || transactionReady}}">先检查云端事务（不登记账号）</button>
-      <button class="primary" bindtap="identify" loading="{{busy}}" disabled="{{busy || !transactionReady}}">读取本人微信身份</button>
+      <button wx:if="{{!pilotMode}}" class="secondary" bindtap="checkTransaction" loading="{{busy}}" disabled="{{busy || transactionReady}}">先检查云端事务（不登记账号）</button>
+      <button class="primary" bindtap="identify" loading="{{busy}}" disabled="{{busy || (!pilotMode && !transactionReady)}}">读取本人微信身份</button>
       <view wx:if="{{identified}}" class="gap">{{accountLabel}} · {{isAdmin ? '已授权负责人' : '普通账号'}}</view>
       <button wx:if="{{identified}}" class="secondary" bindtap="requestNumber" disabled="{{busy}}">获取本人绑定编号</button>
       <view wx:if="{{bindingNumber}}" class="readonly gap">绑定编号：<text class="number">{{bindingNumber}}</text><view class="small muted">有效期至 {{bindingExpiresAt}}（UTC）。请本人确认，编号不能自行开通负责人。</view></view>
     </view>
     <view wx:if="{{error}}" class="error">{{error}}</view>
     <view wx:if="{{message}}" class="notice">{{message}}</view>
-    <view wx:if="{{identified}}" class="card">
-      <view class="subtitle">我能访问的虚构项目</view>
-      <view wx:if="{{!projects.length}}" class="small muted gap">目前没有可访问的测试项目。</view>
+    <view wx:if="{{identified || (pilotMode && (pilotListStatus === 'loading' || pilotListStatus === 'error'))}}" class="card">
+      <view class="subtitle">{{pilotMode ? '我的试点项目' : '我能访问的虚构项目'}}</view>
+      <view wx:if="{{pilotMode && pilotListStatus === 'loading'}}" class="small muted gap">正在核对试点项目…</view>
+      <view wx:if="{{pilotMode && pilotListStatus === 'error'}}" class="small muted gap">暂未核实试点项目，请重新读取。</view>
+      <view wx:if="{{pilotMode && pilotListStatus === 'ready' && pilotCreationStatus === 'check_config'}}" class="small muted gap">请负责人核对本批项目配置。</view>
+      <view wx:if="{{(!pilotMode || (pilotListStatus === 'ready' && pilotCreationStatus !== 'check_config')) && !projects.length}}" class="small muted gap">{{pilotMode ? '目前没有已获准进入的试点项目。' : '目前没有可访问的测试项目。'}}</view>
       <button wx:for="{{projects}}" wx:key="id" class="secondary project-select-button" data-id="{{item.id}}" bindtap="selectProject">
         <view class="project-select-name">{{item.name}} · {{item.roleText}}</view>
         <view class="project-select-id id-text">{{item.id}}</view>
       </button>
-      <button class="link" bindtap="loadProjects">刷新项目列表</button>
+      <button wx:if="{{pilotMode && pilotListStatus === 'error'}}" class="link" bindtap="loadProjects">重新读取试点项目</button>
+      <button wx:elif="{{!pilotMode || pilotListStatus === 'ready'}}" class="link" bindtap="loadProjects">刷新项目列表</button>
     </view>
+    <view wx:if="{{pilotMode && identified && isAdmin && pilotListStatus === 'ready' && pilotCreationStatus === 'available' && !projects.length}}" class="card">
+      <view class="subtitle">负责人：建立试点项目</view>
+      <input class="field gap" value="{{pilotName}}" data-field="pilotName" bindinput="input" maxlength="60" placeholder="输入项目名称" />
+      <button class="primary" bindtap="createProject" disabled="{{busy || !pilotName}}">创建试点项目</button>
+    </view>
+    <block wx:if="{{!pilotMode}}">
     <view wx:if="{{identified && isAdmin}}" class="card">
       <view class="subtitle">负责人：建立虚构测试项目</view>
       <input class="field gap" value="{{projectName}}" data-field="projectName" bindinput="input" maxlength="60" placeholder="以虚构测试开头" />
@@ -101,22 +111,43 @@
       <view wx:if="{{primaryOwnerConcurrencySummary}}" class="small gap">{{primaryOwnerConcurrencySummary}}</view>
       <button wx:if="{{primaryOwnerConcurrencyReport}}" class="secondary" bindtap="copyPrimaryOwnerConcurrency" disabled="{{busy}}">复制主业主并发检查结果</button>
     </view>
+    <view wx:if="{{identified && transactionReady && (mvpCheckReady || mvpStopSummary)}}" class="card">
+      <view class="subtitle">本轮测试 · 管家停止本项目施工安排写入</view>
+      <view class="small muted gap">当前项目：{{selectedProject.name}}</view>
+      <view class="small muted project-id id-text gap">{{selectedProject.id}}</view>
+      <view class="small muted gap">仅停止该项目的施工安排写入并保留历史版本；本入口不能恢复可写，也不改变成员或权限。操作后仍须由管理端回读确认。</view>
+      <button class="danger" bindtap="stopScheduleWrite" loading="{{busy}}" disabled="{{busy || !mvpCheckReady || mvpStopStarted}}">停止本项目施工安排写入</button>
+      <view wx:if="{{mvpStopSummary}}" class="small gap">{{mvpStopSummary}}</view>
+      <button wx:if="{{mvpStopReport}}" class="secondary" bindtap="copyMvpStopReport" disabled="{{busy}}">复制停写结果</button>
+    </view>
+    <view wx:if="{{identified && transactionReady && (mvpWorkerReady || mvpReadSummary)}}" class="card">
+      <view class="subtitle">本轮测试 · 师傅读取非成员项目的拒绝</view>
+      <view class="small muted gap">当前项目：{{selectedProject.name}}</view>
+      <view class="small muted project-id id-text gap">{{selectedProject.id}}</view>
+      <view class="small muted gap">固定目标项目 B：{{mvpControlProjectId}}。以本人微信身份读取其施工安排上下文，预期被服务端拒绝；不修改普通施工允许列表，不展示 B 的资料。</view>
+      <button class="secondary" bindtap="verifyControlProjectDenied" loading="{{busy}}" disabled="{{busy || !mvpWorkerReady || mvpReadStarted}}">验证非成员项目读取被拒绝</button>
+      <view wx:if="{{mvpReadSummary}}" class="small gap">{{mvpReadSummary}}</view>
+    </view>
+    </block>
     <view wx:if="{{identified}}" class="card">
-      <view class="subtitle">申请加入测试项目</view>
+      <view class="subtitle">{{pilotMode ? '申请加入试点项目' : '申请加入测试项目'}}</view>
       <view class="small muted gap">管家提供一次性邀请码后，在此填写。申请后仍需管家核对并批准。</view>
       <input class="field gap" value="{{invitationCode}}" data-field="invitationCode" bindinput="input" maxlength="18" placeholder="输入邀请码" />
       <button class="secondary" bindtap="applyInvitation" disabled="{{busy}}">提交加入申请</button>
     </view>
     <view wx:if="{{selectedProject}}" class="card">
       <view class="subtitle">{{selectedProject.name}} · 成员</view>
+      <view wx:if="{{selectedProject.status === 'completed'}}" class="badge">已完工</view>
       <view class="small muted project-id id-text gap">{{selectedProject.id}}</view>
+      <view wx:if="{{pilotMode}}" class="small muted">本人岗位 {{selectedProject.roleText}}<text wx:if="{{selectedProject.tradeText}}"> · 工种 {{selectedProject.tradeText}}</text></view>
+      <button wx:for="{{pilotStages}}" wx:key="name" class="secondary" bindtap="openPilotStage" data-stage="{{item.name}}">{{item.name}} · {{item.label}}</button>
       <view wx:for="{{members}}" wx:key="id" class="member-row">
         <view>{{item.label}} · {{item.roleText}}</view>
         <view wx:if="{{item.tradeText}}" class="small muted">工种：{{item.tradeText}}</view>
         <button wx:if="{{item.removable}}" class="link" data-id="{{item.userId}}" bindtap="removeMember">移出此成员</button>
       </view>
     </view>
-    <view wx:if="{{selectedProject && isAdmin}}" class="card">
+    <view wx:if="{{selectedProject && isAdmin && selectedProject.status !== 'completed' && (!pilotMode || pilotCanAssignManager)}}" class="card">
       <view class="subtitle">负责人：指定管家</view>
       <view class="small muted project-id id-text gap">{{selectedProject.id}}</view>
       <view class="small muted gap">请先核对对方本人微信显示的十位绑定编号。</view>
@@ -131,11 +162,11 @@
       <view wx:if="{{issuedCode}}" class="readonly gap">邀请码：<text class="number">{{issuedCode}}</text><view class="small muted">只显示这一次；请管家核对对方微信身份后再批准加入。</view></view>
       <view class="divider"></view>
       <view class="subtitle">待核对申请</view>
-      <view wx:if="{{!invitations.length}}" class="small muted gap">暂无待核对申请。</view>
+      <view wx:if="{{!invitations.length}}" class="small muted gap">{{pilotMode ? '暂无有效待核对申请。邀请到期后可重新邀请。' : '暂无待核对申请。'}}</view>
       <view wx:if="{{invitations.length}}" class="small muted gap">请申请人用本人微信获取十位绑定编号，核对后填入。每次只批准对应的一位申请人。</view>
       <input wx:if="{{invitations.length}}" class="field gap" value="{{applicantNumber}}" data-field="applicantNumber" bindinput="input" maxlength="10" type="number" placeholder="该申请人的十位绑定编号" />
       <view wx:for="{{invitations}}" wx:key="id" class="member-row">
-        <view>{{item.applicantLabel}} · {{item.role}}</view>
+        <view>{{item.applicantLabel}} · {{item.role}}<text wx:if="{{pilotMode && item.tradeText}}"> · {{item.tradeText}}</text></view>
         <view class="small muted">请线下核对申请人与本人微信编号。</view>
         <button class="secondary" data-id="{{item.id}}" bindtap="approveInvitation" disabled="{{busy}}">核对后批准加入</button>
       </view>

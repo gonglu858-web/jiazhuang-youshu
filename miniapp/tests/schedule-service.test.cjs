@@ -11,6 +11,38 @@ function hash(value) {
 function memberId(projectId, userId) { return `m_${hash(`${projectId}:${userId}`).slice(0, 40)}`; }
 function uuid(prefix) { return `${prefix}_${Math.random().toString(36).slice(2)}${Date.now()}`; }
 
+// SDK 写入语义替身：普通对象补丁被展开为点路径——只写给出的子键、不删除未出现的键，
+// 空对象不产生任何写入指令；只有 db.command.set 才是整字段赋值。
+// 替身按这两条应用补丁，测试才能区分「逐键更新」与「整字段赋值」。
+const SET_FIELD_OPERATOR = 'set';
+const sdkSetField = value => ({ operator: SET_FIELD_OPERATOR,
+  operands: [JSON.parse(JSON.stringify(value))] });
+function isSetFieldCommand(value) {
+  return !!value && typeof value === 'object' && value.operator === SET_FIELD_OPERATOR &&
+    Array.isArray(value.operands) && value.operands.length === 1;
+}
+function applySdkPatch(target, patch) {
+  const next = { ...target };
+  for (const [key, value] of Object.entries(patch)) {
+    if (isSetFieldCommand(value)) {
+      next[key] = JSON.parse(JSON.stringify(value.operands[0]));
+      continue;
+    }
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      if (Object.keys(value).length === 0) continue;
+      const base = next[key] && typeof next[key] === 'object' && !Array.isArray(next[key])
+        ? { ...next[key] } : {};
+      for (const [sub, subValue] of Object.entries(value)) {
+        base[sub] = JSON.parse(JSON.stringify(subValue));
+      }
+      next[key] = base;
+      continue;
+    }
+    next[key] = JSON.parse(JSON.stringify(value));
+  }
+  return next;
+}
+
 // 全集合快照：用于回滚原子性断言，必须包含 members/schedules/guards/occupancy/revisions/receipts/audits
 function snapshotAll(db, projectId) {
   const data = db.getData();
@@ -91,7 +123,7 @@ function createMockDb(seed = {}) {
             throw error;
           }
           if (updateHook) await updateHook(name, id, txValues[name][id], patch);
-          txValues[name][id] = { ...txValues[name][id], ...clone(patch) };
+          txValues[name][id] = applySdkPatch(txValues[name][id], patch);
         },
         remove: async () => {
           if (removeHook) await removeHook(name, id, txValues[name][id]);
@@ -145,6 +177,7 @@ function createMockDb(seed = {}) {
   }
   return {
     runTransaction,
+    command: { set: sdkSetField },
     collection: name => wrapCollection(data, name),
     setAddHook: fn => { addHook = fn; },
     clearAddHook: () => { addHook = null; },
@@ -209,18 +242,26 @@ test('createSchedule: success and idempotent retry', async () => {
   seedProject(db, 'p1', 'u_manager', 'u_worker', '水电');
   const service = createScheduleService(db);
   const requestId = uuid('req');
-  const result = await service.createSchedule('p1', requestId, baseForm(0, 2), actor('u_manager'));
+  const form = baseForm(0, 2);
+  const result = await service.createSchedule('p1', requestId, form, actor('u_manager'));
   assert.equal(result.status, 'active');
   assert.equal(result.version, 1);
-  const retry = await service.createSchedule('p1', requestId, baseForm(0, 2), actor('u_manager'));
+  const retry = await service.createSchedule('p1', requestId, form, actor('u_manager'));
   assert.deepEqual(retry, result);
   const list = await service.listSchedules('p1');
   assert.equal(list.schedules.length, 1);
   // 月度桶：同一自然月合并为一个桶文档
   const occupancy = await db.collection('schedule_occupancy').where({ projectId: 'p1', trade: '水电' }).get();
-  assert.equal(occupancy.data.length, 1);
-  assert.equal(Object.keys(occupancy.data[0].days).length, 3);
-  assert.equal(occupancy.data[0].schemaVersion, 2);
+  const days = workingDays(form.startDate, form.endDate, []);
+  assert.equal(days.length, 3);
+  const monthOf = day => day.slice(0, 7).replace('-', '');
+  const months = [...new Set(days.map(monthOf))];
+  assert.deepEqual(occupancy.data.map(bucket => bucket.month).sort(), months);
+  for (const bucket of occupancy.data) {
+    const expected = days.filter(day => monthOf(day) === bucket.month);
+    assert.deepEqual(bucket.days, Object.fromEntries(expected.map(day => [day, result.scheduleId])));
+    assert.equal(bucket.schemaVersion, 2);
+  }
   const guard = await db.collection('member_task_guard').doc(`${'p1'}:u_worker`).get();
   assert.equal(guard.data.activeScheduleCount, 1);
 });
@@ -975,7 +1016,7 @@ function createPlatformLimitedMockDb(seed = {}, options = {}) {
   const data = {
     projects: {}, project_members: {}, users: {}, schedules: {}, schedule_revisions: {},
     schedule_occupancy: {}, schedule_receipts: {}, member_task_guard: {}, audit_events: {},
-    app_admins: {}, invitations: {},
+    app_admins: {}, invitations: {}, issue_rectifications: {},
     ...JSON.parse(JSON.stringify(seed))
   };
   let commitVersion = 0;
@@ -1031,7 +1072,7 @@ function createPlatformLimitedMockDb(seed = {}, options = {}) {
           if (inTxn) countOp(true);
           if (hooks.beforeWrite) await hooks.beforeWrite(name, id, 'update');
           if (!txValues[name][id]) throw new Error('doc not found');
-          txValues[name][id] = { ...txValues[name][id], ...clone(patch) };
+          txValues[name][id] = applySdkPatch(txValues[name][id], patch);
         },
         remove: async () => {
           if (inTxn) countOp(true);
@@ -1095,6 +1136,7 @@ function createPlatformLimitedMockDb(seed = {}, options = {}) {
 
   return {
     runTransaction,
+    command: { set: sdkSetField },
     collection: name => wrapCollection(data, name, false),
     setHooks: h => { Object.assign(hooks, h); },
     clearHooks: () => { for (const k of Object.keys(hooks)) delete hooks[k]; },
@@ -1217,6 +1259,7 @@ function seedConflictProject(db, projectId, managerOpenId, workerOpenId, worker2
 function createConflictMockDb(seed = {}) {
   const data = {
     projects: {}, project_members: {}, users: {}, schedules: {}, schedule_revisions: {},
+    issue_rectifications: {},
     schedule_occupancy: {}, schedule_receipts: {}, member_task_guard: {}, audit_events: {},
     // U2：assignManager/维护切换等入口需要 app admin 身份，集合必须存在
     app_admins: {}, invitations: {},
@@ -1271,7 +1314,7 @@ function createConflictMockDb(seed = {}) {
             }
             if (updateHook) await updateHook(name, id, txValues[id], patch);
             self.recordWrite(name, id, 'update');
-            txValues[id] = { ...txValues[id], ...clone(patch) };
+            txValues[id] = applySdkPatch(txValues[id], patch);
             if (hooks.afterWrite) await hooks.afterWrite(name, id, 'update', self);
           },
           remove: async () => {
@@ -1373,12 +1416,13 @@ function createConflictMockDb(seed = {}) {
 
   return {
     runTransaction,
+    command: { set: sdkSetField },
     collection: name => ({
       doc: id => ({
         get: async () => ({ data: clone(data[name]?.[id]) || null }),
         update: async ({ data: patch }) => {
           if (!data[name][id]) throw new Error('doc not found');
-          data[name][id] = { ...data[name][id], ...clone(patch) };
+          data[name][id] = applySdkPatch(data[name][id], patch);
         },
         remove: async () => { delete data[name][id]; }
       }),
@@ -3824,4 +3868,181 @@ test('V3c: each SDK re-entry counts from zero — quantified per-attempt operati
   assert.ok(perAttempt.every(n => n <= 80), '任何单次 attempt 都不得超过 80，实际 ' + JSON.stringify(perAttempt));
   // 产品侧峰值口径：重入后的 attempt 峰值同样只有 60
   assert.equal(service.currentAttemptPeak(), 60, '产品记录的最近一次 attempt 峰值应为 60，实际 ' + service.currentAttemptPeak());
+});
+
+// ==================== 施工安排取消后的日期占用（业务入口） ====================
+// 依据 docs/Codex复核与返修任务-施工安排取消后的日期占用-20261122.md：
+// 已有月度占用桶必须用 SDK 整字段赋值写回最终 days；普通对象只会写给出的日期子键，
+// 被取消的日期仍留在库里并继续占用。以下用例从 service.execute 业务入口走完整流程。
+
+const OCCUPANCY_MONTH_KEY = 'p1:水电:202611';
+
+function createOccupancyHarness(db, options = {}) {
+  const service = createService(db, {
+    now: options.now || (() => new Date('2026-11-22T02:00:00.000Z')),
+    id: options.id || uuid
+  });
+  return { service, call: (who, action, body) => service.execute({ action, ...body }, wxctx(who)) };
+}
+
+function occupancyForm(workerUserId, startDate, endDate, trade = '水电') {
+  return { stage: '水电隐蔽工程', trade, workerUserId, startDate, endDate,
+    expectedDate: endDate, restDays: [], content: '日期占用返修' };
+}
+
+function occupancyDays(db) {
+  const bucket = db.getData().schedule_occupancy[OCCUPANCY_MONTH_KEY];
+  return bucket ? bucket.days : undefined;
+}
+
+test('替身语义：普通对象补丁不删除旧日期，整字段赋值才替换整表', async () => {
+  const db = createMockDb();
+  db.collection('schedule_occupancy').add({ data: { _id: OCCUPANCY_MONTH_KEY, schemaVersion: 2,
+    projectId: 'p1', trade: '水电', month: '202611',
+    days: { '2026-11-22': 's_old', '2026-11-23': 's_keep' } } });
+  await db.collection('schedule_occupancy').doc(OCCUPANCY_MONTH_KEY)
+    .update({ data: { days: { '2026-11-23': 's_keep' } } });
+  assert.deepEqual(occupancyDays(db), { '2026-11-22': 's_old', '2026-11-23': 's_keep' },
+    '逐键更新只写给出的日期，旧日期仍被占用');
+  await db.collection('schedule_occupancy').doc(OCCUPANCY_MONTH_KEY)
+    .update({ data: { days: sdkSetField({ '2026-11-23': 's_keep' }) } });
+  assert.deepEqual(occupancyDays(db), { '2026-11-23': 's_keep' }, '整字段赋值替换整表');
+});
+
+test('取消当月唯一一天后可同日重建，库内旧日期真正移除', async () => {
+  const db = createConflictMockDb();
+  const { workerUserId } = seedConflictProject(db, 'p1', 'manager_openid', 'worker_openid', null, '水电');
+  const { call } = createOccupancyHarness(db);
+  let addPayload = null;
+  db.setAddHook((name, value) => { if (name === 'schedule_occupancy') addPayload = value; });
+  const created = await call('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-22', '2026-11-22')
+  });
+  db.clearAddHook();
+  assert.equal(isSetFieldCommand(addPayload.days), false, '首次新增仍写普通对象');
+  assert.deepEqual(occupancyDays(db), { '2026-11-22': created.scheduleId });
+
+  const patches = [];
+  db.setUpdateHook((name, id, before, patch) => {
+    if (name === 'schedule_occupancy') patches.push({ id, before, patch });
+  });
+  const cancelled = await call('manager_openid', 'cancelSchedule', {
+    projectId: 'p1', scheduleId: created.scheduleId, expectedVersion: 1,
+    requestId: uuid('req'), reason: '方案变更'
+  });
+  db.clearUpdateHook();
+  assert.equal(cancelled.status, 'cancelled');
+  assert.deepEqual(occupancyDays(db), {}, '取消后日期必须真正移除');
+  assert.equal(patches.length, 1, '每桶一次写入');
+  assert.equal(patches[0].id, OCCUPANCY_MONTH_KEY);
+  assert.equal(isSetFieldCommand(patches[0].patch.days), true, '已有桶必须整字段赋值');
+  assert.deepEqual(Object.keys(patches[0].patch).sort(), ['days', 'updatedAt']);
+  const snapshot = db.getData();
+  assert.equal(Object.values(snapshot.schedule_receipts).filter(r => r.action === 'cancelSchedule').length, 1);
+  assert.equal(Object.values(snapshot.audit_events).filter(a => a.action === 'cancelSchedule').length, 1);
+
+  const rebuilt = await call('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-22', '2026-11-22')
+  });
+  assert.equal(rebuilt.version, 1);
+  assert.deepEqual(occupancyDays(db), { '2026-11-22': rebuilt.scheduleId }, '同日重建占用成功');
+  assert.equal(Object.keys(db.getData().schedules).length, 2, '取消记录保留');
+});
+
+test('同月两份安排：取消其一后释放日期可重建，另一份仍受冲突保护', async () => {
+  const db = createConflictMockDb();
+  const { workerUserId } = seedConflictProject(db, 'p1', 'manager_openid', 'worker_openid', null, '水电');
+  const { call } = createOccupancyHarness(db);
+  const first = await call('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-22', '2026-11-22')
+  });
+  const second = await call('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-23', '2026-11-23')
+  });
+  assert.deepEqual(occupancyDays(db),
+    { '2026-11-22': first.scheduleId, '2026-11-23': second.scheduleId });
+
+  await call('manager_openid', 'cancelSchedule', {
+    projectId: 'p1', scheduleId: first.scheduleId, expectedVersion: 1,
+    requestId: uuid('req'), reason: '只取消第一天'
+  });
+  assert.deepEqual(occupancyDays(db), { '2026-11-23': second.scheduleId }, '同月另一份占用保留');
+
+  const rebuilt = await call('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-22', '2026-11-22')
+  });
+  assert.deepEqual(occupancyDays(db),
+    { '2026-11-22': rebuilt.scheduleId, '2026-11-23': second.scheduleId });
+
+  // 另一份仍在施工的日期依旧受保护。
+  await assert.rejects(call('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-23', '2026-11-23')
+  }), { code: 'SCHEDULE_CONFLICT' });
+  assert.equal(occupancyDays(db)['2026-11-23'], second.scheduleId, '冲突未改动占用');
+});
+
+test('改期释放旧日并占用新日', async () => {
+  const db = createConflictMockDb();
+  const { workerUserId } = seedConflictProject(db, 'p1', 'manager_openid', 'worker_openid', null, '水电');
+  const { call } = createOccupancyHarness(db);
+  const created = await call('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-22', '2026-11-22')
+  });
+  const updated = await call('manager_openid', 'updateSchedule', {
+    projectId: 'p1', scheduleId: created.scheduleId, expectedVersion: 1, requestId: uuid('req'),
+    reason: '改到次日', form: occupancyForm(workerUserId, '2026-11-23', '2026-11-23')
+  });
+  assert.equal(updated.version, 2);
+  assert.deepEqual(occupancyDays(db), { '2026-11-23': created.scheduleId }, '旧日释放、新日占用');
+  // 释放出来的旧日可重新安排。
+  const reuse = await call('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-22', '2026-11-22')
+  });
+  assert.deepEqual(occupancyDays(db),
+    { '2026-11-22': reuse.scheduleId, '2026-11-23': created.scheduleId });
+});
+
+test('整字段能力不可用时安全失败：不写库、不推进版本、不回退逐键更新', async () => {
+  const db = createConflictMockDb();
+  const { workerUserId } = seedConflictProject(db, 'p1', 'manager_openid', 'worker_openid', null, '水电');
+  const { call } = createOccupancyHarness(db);
+  const created = await call('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-22', '2026-11-22')
+  });
+  // 另一个库先去掉 SDK 整字段命令再装配服务：新增桶仍可写，已有桶的写回必须安全失败。
+  const bare = createConflictMockDb();
+  seedConflictProject(bare, 'p1', 'manager_openid', 'worker_openid', null, '水电');
+  delete bare.command;
+  const service = createService(bare, {
+    now: () => new Date('2026-11-22T02:00:00.000Z'), id: uuid
+  });
+  const callBare = (who, action, body) => service.execute({ action, ...body }, wxctx(who));
+  const bareCreated = await callBare('manager_openid', 'createSchedule', {
+    projectId: 'p1', requestId: uuid('req'),
+    form: occupancyForm(workerUserId, '2026-11-22', '2026-11-22')
+  });
+  const bareBefore = bare.getData();
+  await assert.rejects(callBare('manager_openid', 'cancelSchedule', {
+    projectId: 'p1', scheduleId: bareCreated.scheduleId, expectedVersion: 1,
+    requestId: uuid('req'), reason: '取消'
+  }), { code: 'OCCUPANCY_WRITE_UNAVAILABLE' });
+  assert.deepEqual(bare.getData(), bareBefore, '能力缺失时整笔事务无变更');
+  assert.equal(bare.getData().schedules[bareCreated.scheduleId].status, 'active');
+  assert.equal(bare.getData().schedules[bareCreated.scheduleId].version, 1);
+  // 对照组：具备整字段能力时，同一流程正常完成。
+  const cancelled = await call('manager_openid', 'cancelSchedule', {
+    projectId: 'p1', scheduleId: created.scheduleId, expectedVersion: 1,
+    requestId: uuid('req'), reason: '取消'
+  });
+  assert.equal(cancelled.status, 'cancelled');
+  assert.deepEqual(occupancyDays(db), {});
 });

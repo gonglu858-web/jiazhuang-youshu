@@ -13,7 +13,8 @@ const assert = (condition, message) => {
 const account = state => state.accounts.find(item => item.id === state.currentUserId);
 const membership = (state, projectId) => state.members.find(item => item.projectId === projectId && item.userId === state.currentUserId && item.status === 'active');
 const canRead = (state, projectId) => !!(account(state) && (account(state).leader || membership(state, projectId)));
-const canManage = (state, projectId) => (membership(state, projectId) || { roles: [] }).roles.includes('管家');
+const canManage = (state, projectId) => state.projects.find(item => item.id === projectId)?.status !== 'completed' &&
+  (membership(state, projectId) || { roles: [] }).roles.includes('管家');
 
 function project(state, projectId) {
   const result = state.projects.find(item => item.id === projectId);
@@ -27,7 +28,8 @@ function activeOn(schedule, date) {
 
 function workerCanPost(state, schedule, date) {
   const member = membership(state, schedule.projectId);
-  return !!(member && member.roles.includes('师傅') && member.trades.includes(schedule.trade) && activeOn(schedule, date));
+  return !!(state.projects.find(item => item.id === schedule.projectId)?.status !== 'completed' &&
+    member && member.roles.includes('师傅') && member.trades.includes(schedule.trade) && activeOn(schedule, date));
 }
 
 function scheduleStatus(state, schedule, date) {

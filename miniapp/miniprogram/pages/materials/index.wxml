@@ -1,0 +1,109 @@
+<view class="page">
+  <view class="title">{{tasks ? '材料确认' : '材料进场'}}</view>
+  <view wx:if="{{projectName}}" class="muted">{{projectName}}</view>
+  <view wx:if="{{loading}}" class="notice">正在读取材料批次…</view>
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{notice}}" class="notice">{{notice}}</view>
+  <view wx:if="{{todoVersion && batch && todoVersion !== batch.version}}" class="notice">首页事项为第 {{todoVersion}} 版，当前已更新到第 {{batch.version}} 版。</view>
+  <button wx:if="{{error && !loading}}" class="secondary" bindtap="refresh" disabled="{{busy}}">重新读取</button>
+  <view wx:if="{{archived}}" class="notice">项目已完工，可查看原批次和历史。</view>
+  <view wx:elif="{{sourceState === 'unavailable' && !tasks}}" class="notice">项目材料来源待核实，竣工仍会等待完整批次记录。</view>
+
+  <view wx:if="{{pending}}" class="card">
+    <view class="subtitle">{{pendingOtherBatch ? '另有原笔待核对' : '本机原笔待核对'}}</view>
+    <view>{{actionLabels[pending.operation]}}<text wx:if="{{pendingName}}"> · {{pendingName}}</text><text wx:if="{{pendingShortId}}"> · 批次尾号 {{pendingShortId}}</text></view>
+    <block wx:if="{{!pendingOtherBatch}}">
+      <view wx:if="{{pending.form}}" class="muted">{{pending.form.brand}} · {{pending.form.spec}} · {{pending.form.quantity}}{{pending.form.unit}}</view>
+      <view wx:if="{{pending.form}}" class="muted">{{pending.form.date}} · {{pending.form.location}}</view>
+      <view wx:if="{{pending.note}}" class="prewrap">{{pending.note}}</view>
+      <view wx:for="{{pending.items}}" wx:key="id" class="row">
+        <image wx:if="{{item.type === 'image'}}" class="thumb" src="{{item.path}}" mode="aspectFill"/>
+        <text>{{item.type === 'image' ? '照片' : '视频'}} · {{item.capturedAt}} · {{item.phase === 'confirmed' ? '已确认' : '待续交'}}</text>
+      </view>
+    </block>
+    <button wx:if="{{canEndRejectedMaterial}}" class="primary" bindtap="endRejectedMaterial" disabled="{{busy || loading}}">核对原笔并查看最新批次</button>
+    <button wx:elif="{{pendingOtherBatch}}" class="secondary" bindtap="openPendingBatch" disabled="{{busy || loading}}">打开原笔{{pendingShortId ? '批次' : '登记'}}</button>
+    <button wx:else class="primary" bindtap="continuePending" disabled="{{busy || loading}}">继续原笔</button>
+  </view>
+
+  <block wx:if="{{!loading && actorUserId}}">
+    <view wx:if="{{!batch}}">
+      <button wx:if="{{canAdd && !tasks && !pending && !editing}}" class="primary" data-operation="add" bindtap="start">登记本次到货</button>
+      <view wx:if="{{tasks && !owner}}" class="notice">当前账号没有本项目的主业主待办。</view>
+      <view wx:elif="{{!batches.length && !editing && (tasks || !legacySummaries.length)}}" class="muted">{{tasks ? '暂无待确认批次' : '暂无可查看的批次'}}</view>
+      <block wx:if="{{!tasks}}">
+        <view wx:for="{{legacySummaries}}" wx:key="id" class="notice">{{item.name}} · {{statusLabels[item.status]}} · 仅有旧批摘要</view>
+      </block>
+      <button wx:for="{{batches}}" wx:key="id" class="batch-card" data-id="{{item.id}}" bindtap="selectBatch" disabled="{{busy}}">
+        <view class="row"><text>{{item.form.name}}</text><text class="badge">{{statusLabels[item.status]}}</text></view>
+        <view class="muted small">{{item.form.date}} · {{item.form.location}} · 第 {{item.version}} 版</view>
+      </button>
+    </view>
+
+    <view wx:if="{{batch}}" class="card">
+      <button class="link" bindtap="selectBatch" disabled="{{busy}}">返回批次列表</button>
+      <view class="row"><view class="subtitle">{{batch.form.name}}</view><view class="badge">{{statusLabels[batch.status]}}</view></view>
+      <view>{{batch.form.brand}} · {{batch.form.spec}} · {{batch.form.quantity}}{{batch.form.unit}}</view>
+      <view>{{batch.form.date}} · {{batch.form.location}} · 第 {{batch.version}} 版</view>
+      <block wx:if="{{!editing && !pending}}">
+        <button wx:if="{{batch.actions.supplement}}" class="primary" data-operation="supplement" bindtap="start">现场补拍</button>
+        <button wx:if="{{batch.actions.resubmit}}" class="primary" data-operation="resubmit" bindtap="start">处理后重新取证</button>
+        <button wx:if="{{batch.actions.edit}}" class="secondary" data-operation="edit" bindtap="start">更正资料</button>
+        <button wx:if="{{batch.actions.confirm}}" class="primary" data-operation="confirm" bindtap="start">确认本批</button>
+        <button wx:if="{{batch.actions.report}}" class="secondary" data-operation="report" bindtap="start">提出问题</button>
+      </block>
+    </view>
+
+    <view wx:if="{{editing && !pending}}" class="card">
+      <view class="subtitle">{{actionLabels[editing]}}</view>
+      <block wx:if="{{editing === 'add' || editing === 'edit' || editing === 'resubmit'}}">
+        <view wx:for="{{fields}}" wx:key="key" class="field">
+          <view>{{item.label}}</view>
+          <input value="{{form[item.key]}}" data-key="{{item.key}}" bindinput="input" maxlength="120" disabled="{{busy}}"/>
+        </view>
+        <view class="field">进场日期<picker mode="date" value="{{form.date}}" data-key="date" bindchange="input" disabled="{{busy}}"><view>{{form.date}}</view></picker></view>
+        <view class="field">使用位置
+          <view class="spaces">
+            <button wx:for="{{spaces}}" wx:key="name" class="{{item.selected ? 'selected' : ''}}" data-name="{{item.name}}" bindtap="toggleSpace" disabled="{{busy}}">{{item.name}}</button>
+          </view>
+          <textarea value="{{form.location}}" data-key="location" bindinput="input" maxlength="240" placeholder="也可填写其他使用位置" disabled="{{busy}}"/>
+        </view>
+      </block>
+      <view wx:if="{{editing === 'report' || editing === 'resubmit' || editing === 'edit'}}" class="field">
+        <view>{{editing === 'report' ? '问题说明' : editing === 'edit' ? '更正原因' : '处理说明'}}</view>
+        <textarea value="{{note}}" bindinput="inputNote" maxlength="1000" disabled="{{busy}}"/>
+      </view>
+      <block wx:if="{{editing === 'add' || editing === 'supplement' || editing === 'resubmit'}}">
+        <view class="muted">{{editing === 'supplement' ? '原有效影像会保留，请补足三张照片和一段视频。' : '请用相机拍至少三张照片和一段视频，每段视频最长 60 秒。'}}</view>
+        <view class="actions">
+          <button class="secondary" data-type="image" bindtap="capture" disabled="{{busy}}">拍现场照片</button>
+          <button class="secondary" data-type="video" bindtap="capture" disabled="{{busy}}">录现场视频</button>
+        </view>
+        <view wx:for="{{media}}" wx:key="id" class="row">
+          <image wx:if="{{item.type === 'image'}}" class="thumb" src="{{item.path}}" mode="aspectFill"/>
+          <text>{{item.type === 'image' ? '拍摄' : '录制'}} {{item.capturedAt}}</text>
+          <button class="link" data-id="{{item.id}}" bindtap="remove" disabled="{{busy}}">移除</button>
+        </view>
+      </block>
+      <view wx:if="{{editing === 'confirm'}}" class="muted">确认本批材料信息及到货情况。</view>
+      <button class="primary" bindtap="save" disabled="{{busy}}">保存{{actionLabels[editing]}}</button>
+      <button class="link" bindtap="cancelEditor" disabled="{{busy}}">返回</button>
+    </view>
+
+    <block wx:if="{{batch}}">
+      <view class="subtitle">批次历史</view>
+      <view wx:for="{{batch.history}}" wx:key="version" class="card">
+        <view class="label">第 {{item.version}} 版 · {{actionLabels[item.operation]}}</view>
+        <view class="muted small">{{item.by}}（{{item.role}}） · {{item.at}}</view>
+        <view wx:if="{{item.note}}" class="prewrap">{{item.note}}</view>
+        <view wx:if="{{item.previousConfirmation}}" class="muted small">原确认 · {{item.previousConfirmation.by}}（{{item.previousConfirmation.role}}） · {{item.previousConfirmation.at}}</view>
+        <view wx:if="{{item.form}}" class="small">{{item.form.name}} · {{item.form.brand}} · {{item.form.spec}} · {{item.form.quantity}}{{item.form.unit}}</view>
+        <view wx:if="{{item.form}}" class="small">{{item.form.date}} · {{item.form.location}}</view>
+        <view wx:for="{{item.media}}" wx:for-item="file" wx:key="id" class="media-row">
+          <button class="link" data-id="{{file.id}}" data-version="{{item.version}}" bindtap="viewMedia">{{file.type === 'image' ? '看照片' : '播放视频'}} · {{file.capturedAt}}</button>
+          <video wx:if="{{playing.id === file.id && playing.version === item.version}}" src="{{playing.url}}" controls />
+        </view>
+      </view>
+    </block>
+  </block>
+</view>

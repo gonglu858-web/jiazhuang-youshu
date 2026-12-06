@@ -1,0 +1,14 @@
+<view class="page">
+  <view wx:if="{{detail}}" class="card">
+    <view class="title">{{detail.title}}</view>
+    <view>{{detail.location}} · 第 {{detail.version}} 版</view>
+    <view>主业主的异议：{{detail.reason}}</view>
+    <view>复查结论：需整改</view>
+    <view>说明：{{s.newNote}}</view>
+    <view>依据：{{s.newBasis}}</view>
+    <button wx:if="{{!saved}}" disabled="{{saving || error}}" bindtap="save">保存复查结论</button>
+    <view wx:if="{{!saved && !error}}">请先保存，看到「已保存」后再返回待办。</view>
+    <view wx:if="{{saved}}">已保存，请返回待办。</view>
+  </view>
+  <view wx:if="{{error}}">{{error}}</view>
+</view>

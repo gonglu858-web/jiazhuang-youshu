@@ -5,10 +5,19 @@
     "pages/schedule/schedule",
     "pages/schedule-detail/schedule-detail",
     "pages/record/record",
+    "pages/record-correction/index",
     "pages/members/members",
     "pages/access/access",
     "pages/permission-check/permission-check",
-    "pages/schedule-sandbox/schedule-sandbox"
+    "pages/schedule-sandbox/schedule-sandbox",
+    "pages/issues/index",
+    "pages/issue-detail/index",
+    "pages/photo-local-check/index",
+    "pages/stage-acceptance/stage-acceptance",
+    "pages/materials/index",
+    "pages/extras/index",
+    "pages/design/index",
+    "pages/warranty/index"
   ],
   "window": {
     "navigationBarTitleText": "装修进度验收",

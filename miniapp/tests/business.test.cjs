@@ -119,7 +119,7 @@ test('本机相机文件未全部保存时不能生成记录，空位置和说�
   const state = stateFor('electric');
   const media = photos(3).map(item => ({ ...item, source: 'camera', path: 'test-temp.jpg' }));
   assert.throws(() => b.publishRecord(state, input(media), today, now, 'r1'), /尚未全部保存/);
-  assert.equal(b.publishRecord(state, input(media.map(item => ({ ...item, saved: true }))), today, now, 'r1').records.length, 2);
+  assert.equal(b.publishRecord(state, input(media.map(item => ({ ...item, saved: true }))), today, now, 'r1').records.length, state.records.length + 1);
   for (const change of [{ location: '' }, { note: '  ' }]) assert.throws(() => b.publishRecord(state, { ...input(), ...change }, today, now, 'r1'));
   assert.equal(SPACES.length, 13);
 });

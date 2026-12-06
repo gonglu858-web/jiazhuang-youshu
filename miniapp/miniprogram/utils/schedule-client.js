@@ -18,7 +18,7 @@ function checkEntry(projectId, testProof) {
   if (!Array.isArray(cfg.allowedProjectIds) || !cfg.allowedProjectIds.includes(projectId)) {
     return { allowed: false, reason: '该项目不在施工安排试点列表中。' };
   }
-  return { allowed: true };
+  return { allowed: true, envId: cfg.envId };
 }
 
 function pickFilters(filters, allowed) {
@@ -116,11 +116,13 @@ function validateSuccessResponse(action, res) {
   return true;
 }
 
-async function call(action, projectId, body) {
+async function call(action, projectId, body, envId) {
   let result;
   try {
     result = await wx.cloud.callFunction({
       name: 'memberAccess',
+      // 显式使用已过门槛核对的目标环境，避免页面初始环境与实际调用环境分离。
+      config: envId ? { env: envId } : undefined,
       data: { action, projectId, ...body }
     });
   } catch (error) {
@@ -165,53 +167,53 @@ async function call(action, projectId, body) {
 function listSchedules(projectId, filters = {}, testProof) {
   const entry = checkEntry(projectId, testProof);
   if (!entry.allowed) throw entryError(entry.reason);
-  return call('listSchedules', projectId, pickFilters(filters, LIST_FILTERS));
+  return call('listSchedules', projectId, pickFilters(filters, LIST_FILTERS), entry.envId);
 }
 
 function getSchedule(projectId, scheduleId, testProof) {
   const entry = checkEntry(projectId, testProof);
   if (!entry.allowed) throw entryError(entry.reason);
-  return call('getSchedule', projectId, { scheduleId });
+  return call('getSchedule', projectId, { scheduleId }, entry.envId);
 }
 
 function listScheduleRevisions(projectId, scheduleId, filters = {}, testProof) {
   const entry = checkEntry(projectId, testProof);
   if (!entry.allowed) throw entryError(entry.reason);
-  return call('listScheduleRevisions', projectId, { scheduleId, ...pickFilters(filters, REVISION_FILTERS) });
+  return call('listScheduleRevisions', projectId, { scheduleId, ...pickFilters(filters, REVISION_FILTERS) }, entry.envId);
 }
 
 function getScheduleContext(projectId, testProof) {
   const entry = checkEntry(projectId, testProof);
   if (!entry.allowed) throw entryError(entry.reason);
-  return call('getScheduleContext', projectId, {});
+  return call('getScheduleContext', projectId, {}, entry.envId);
 }
 
 function createSchedule(projectId, form, options = {}, testProof) {
   const entry = checkEntry(projectId, testProof);
   if (!entry.allowed) throw entryError(entry.reason);
   const requestId = options.requestId || uid();
-  return call('createSchedule', projectId, { requestId, form, expectedConfirmed: options.expectedConfirmed });
+  return call('createSchedule', projectId, { requestId, form, expectedConfirmed: options.expectedConfirmed }, entry.envId);
 }
 
 function updateSchedule(projectId, scheduleId, expectedVersion, form, reason, options = {}, testProof) {
   const entry = checkEntry(projectId, testProof);
   if (!entry.allowed) throw entryError(entry.reason);
   const requestId = options.requestId || uid();
-  return call('updateSchedule', projectId, { scheduleId, expectedVersion, requestId, form, reason, expectedConfirmed: options.expectedConfirmed });
+  return call('updateSchedule', projectId, { scheduleId, expectedVersion, requestId, form, reason, expectedConfirmed: options.expectedConfirmed }, entry.envId);
 }
 
 function reassignSchedule(projectId, scheduleId, expectedVersion, workerUserId, reason, options = {}, testProof) {
   const entry = checkEntry(projectId, testProof);
   if (!entry.allowed) throw entryError(entry.reason);
   const requestId = options.requestId || uid();
-  return call('reassignSchedule', projectId, { scheduleId, expectedVersion, requestId, workerUserId, reason });
+  return call('reassignSchedule', projectId, { scheduleId, expectedVersion, requestId, workerUserId, reason }, entry.envId);
 }
 
 function cancelSchedule(projectId, scheduleId, expectedVersion, reason, options = {}, testProof) {
   const entry = checkEntry(projectId, testProof);
   if (!entry.allowed) throw entryError(entry.reason);
   const requestId = options.requestId || uid();
-  return call('cancelSchedule', projectId, { scheduleId, expectedVersion, requestId, reason });
+  return call('cancelSchedule', projectId, { scheduleId, expectedVersion, requestId, reason }, entry.envId);
 }
 
 function entryError(reason) {

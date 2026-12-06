@@ -21,4 +21,14 @@ function time(value = new Date()) {
   return `${day(date)} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-module.exports = { day, shift, validDay, time };
+function beijingTimeText(value) {
+  if (typeof value !== 'string' || !value.trim()) return '未记录';
+  // 旧资料可能只有日期或没有时区，保留原文，避免重复换算。
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return value;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return value;
+  const iso = new Date(ms + 8 * 60 * 60 * 1000).toISOString();
+  return iso.slice(0, 10) + ' ' + iso.slice(11, 19) + '（北京时间）';
+}
+
+module.exports = { day, shift, validDay, time, beijingTimeText };

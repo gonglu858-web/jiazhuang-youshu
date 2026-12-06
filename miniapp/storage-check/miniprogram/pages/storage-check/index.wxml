@@ -1,0 +1,35 @@
+<view class="page">
+  <view class="title">存储最小隔离验证（本地准备）</view>
+  <view class="notice">{{notice}}</view>
+  <view wx:if="{{!enabled}}" class="muted">默认关闭：独立测试小程序包，未接生产首页，不初始化云环境、零云请求。真实执行须另经 Codex 执行页批准。</view>
+  <block wx:if="{{enabled}}">
+    <view class="card">
+      <view class="label">固定清单对象（服务端决定项目与文件归属）</view>
+      <picker range="{{objectIds}}" value="0" bindchange="onSelectObject"><view class="field">当前：{{selectedObjectId}} ▾</view></picker>
+    </view>
+    <view class="card">
+      <view class="label">G1 素材与临时路径</view>
+      <button class="secondary" disabled="{{busy}}" bindtap="chooseAssets">选择测试照片／视频</button>
+      <button class="primary" disabled="{{busy || !enabled || assets.length === 0 || actionsUsed >= maxActionsPerPageSession || uploadBlocked}}" bindtap="uploadTemp">按清单路径上传</button>
+      <view class="muted">会话动作上限 {{maxActionsPerPageSession}} 次（本地节流）；失败或结果未知后停止同路径重发。总次数由受控执行页人工记账。</view>
+      <view wx:if="{{lastUpload}}" class="muted">上次上传实际返回：{{lastUpload.status}} · 对象 {{lastUpload.objectId}} · 返回 fileID：{{lastUpload.returnedFileID ? '是' : '否'}}</view>
+      <view class="muted">已选 {{assets.length}} 个；单文件不超过 20 MiB，视频不超过 60 秒，批次不超过 12 个。</view>
+      <view class="muted">G1：{{steps.G1}}</view>
+    </view>
+    <view class="card">
+      <view class="label">动作与实现状态</view>
+      <button wx:for="{{actions}}" wx:key="key" class="primary" data-action="{{item.key}}" disabled="{{busy || !item.enabled}}" bindtap="onAction">{{item.label}}</button>
+      <view class="muted">G2：{{steps.G2}}</view>
+      <view class="muted">G3：{{steps.G3}}</view>
+      <view class="muted">G4：{{steps.G4}}</view>
+    </view>
+    <view wx:if="{{resultText}}" class="notice">{{resultText}}</view>
+    <view wx:if="{{result}}" class="card">
+      <view class="label">结构化结果（不含链接、签名、fileID 或完整身份）</view>
+      <view class="readonly">对象：{{result.objectId || '—'}}</view>
+      <view class="readonly">结果码：{{result.code || 'OK'}}</view>
+      <view class="readonly">内容摘要：{{result.digest || '—'}}</view>
+    </view>
+    <view class="muted">替身与本地测试不证明平台规则、CI、对象事实能力或短链期限有效；未实现步骤不生成执行页。</view>
+  </block>
+</view>

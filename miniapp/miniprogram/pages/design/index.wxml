@@ -1,0 +1,73 @@
+<view class="page">
+  <view class="title">设计图纸</view>
+  <view wx:if="{{projectName}}" class="muted">{{projectName}}</view>
+  <view wx:if="{{loading}}" class="notice">正在读取设计资料…</view>
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{notice}}" class="notice">{{notice}}</view>
+  <button wx:if="{{error && !loading}}" class="secondary" bindtap="refresh" disabled="{{busy}}">重新读取</button>
+  <block wx:if="{{!loading && actorUserId}}">
+    <view wx:if="{{pending}}" class="card">
+      <view class="subtitle">原笔待核对</view>
+      <view>{{pending.form.name}} · {{pending.items.length}} 份附件</view>
+      <button wx:if="{{canEndOld}}" class="primary" bindtap="endPending" disabled="{{busy}}">核对并结束过期草稿</button>
+      <button wx:elif="{{canManage}}" class="primary" bindtap="resume" disabled="{{busy}}">继续原笔</button>
+    </view>
+    <block wx:if="{{!design}}">
+      <view wx:if="{{canManage && !pending && !editing}}" class="actions">
+        <button wx:for="{{choices}}" wx:key="kind" class="secondary" data-kind="{{item.kind}}" bindtap="start">添加{{item.title}}</button>
+      </view>
+      <button wx:for="{{rows}}" wx:key="id" class="batch-card" data-id="{{item.id}}" bindtap="select" disabled="{{busy}}">
+        <view class="row"><text>{{item.name}}</text><text>V{{item.version}}</text></view>
+        <view class="muted">{{kinds[item.kind]}} · {{item.space}}</view>
+      </button>
+      <view wx:if="{{!rows.length && !editing && !pending}}" class="muted">暂无设计资料</view>
+    </block>
+    <view wx:if="{{design}}" class="card">
+      <button class="link" bindtap="select" disabled="{{busy}}">返回资料列表</button>
+      <view class="subtitle">{{design.name}}</view>
+      <view class="muted">{{kinds[design.kind]}} · 当前 V{{design.version}}</view>
+      <button wx:if="{{canManage && !pending && !editing}}" class="primary" bindtap="start">从当前版更新</button>
+      <view class="spaces">
+        <button wx:for="{{design.history}}" wx:key="version" data-version="{{item.version}}"
+          class="{{selected.version === item.version ? 'selected' : ''}}" bindtap="selectVersion" disabled="{{busy}}">
+          V{{item.version}}{{item.version === design.version ? ' · 当前' : ''}}
+        </button>
+      </view>
+      <view wx:if="{{selected}}" class="gap">
+        <view>{{selected.name}} · {{selected.space}}</view>
+        <view class="small muted">{{selected.role}} · 账号尾号 {{selected.actorSuffix}} · {{selected.at}}</view>
+        <view wx:for="{{selected.files}}" wx:key="id" class="media-row">
+          <text>{{item.name}}</text>
+          <button class="link" data-id="{{item.id}}" bindtap="openFile" disabled="{{busy}}">
+            {{item.format === 'dwg' ? '转发 DWG 源文件' : item.format === 'pdf' ? '查看 PDF' : selected.kind === 'panorama' ? '预览封面' : '预览图片'}}
+          </button>
+        </view>
+        <button wx:if="{{selected.kind === 'panorama'}}" class="secondary" bindtap="showPanorama" disabled="{{busy}}">查看全景链接</button>
+        <view wx:if="{{panoramaLink}}" class="prewrap">{{panoramaLink}}<button class="link" bindtap="copyPanorama">复制链接</button></view>
+      </view>
+    </view>
+    <view wx:if="{{editing && !pending}}" class="card">
+      <view class="subtitle">{{design ? '更新' : '添加'}}{{kinds[form.kind]}}</view>
+      <view class="field">名称<input value="{{form.name}}" data-field="name" bindinput="input" maxlength="120" disabled="{{busy}}"/></view>
+      <view class="field">对应空间
+        <view class="spaces">
+          <button wx:for="{{spaces}}" wx:key="name" data-name="{{item.name}}" class="{{item.selected ? 'selected' : ''}}"
+            bindtap="toggleSpace" disabled="{{busy}}">{{item.name}}</button>
+        </view>
+        <textarea value="{{form.space}}" data-field="space" bindinput="input" maxlength="240" disabled="{{busy}}" placeholder="也可填写玄关等位置"/>
+      </view>
+      <view wx:if="{{form.kind === 'panorama'}}" class="field">全景分享链接
+        <textarea value="{{form.link}}" data-field="link" bindinput="input" maxlength="2000" disabled="{{busy}}"/>
+      </view>
+      <view class="actions">
+        <button class="secondary" data-source="file" bindtap="choose" disabled="{{busy}}">{{form.kind === 'drawing' ? '选择 PDF 或 DWG' : '选择图片文件'}}</button>
+        <button wx:if="{{form.kind !== 'drawing'}}" class="secondary" data-source="album" bindtap="choose" disabled="{{busy}}">从相册选图</button>
+      </view>
+      <view wx:for="{{items}}" wx:key="id" class="media-row">
+        <text>{{item.name}}</text><button class="link" data-id="{{item.id}}" bindtap="remove" disabled="{{busy}}">移除</button>
+      </view>
+      <button class="primary" bindtap="save" disabled="{{busy}}">保存此版本</button>
+      <button class="link" bindtap="cancel" disabled="{{busy}}">取消编辑</button>
+    </view>
+  </block>
+</view>

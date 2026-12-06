@@ -4,8 +4,15 @@ const { createService, APPID } = require('../cloudfunctions/memberAccess/service
 const { createScheduleService } = require('../cloudfunctions/memberAccess/schedule-service');
 
 const clone = value => JSON.parse(JSON.stringify(value));
+// 与真实 SDK 一致：普通对象补丁是点路径（只写给出的子键），db.command.set 才是整字段赋值。
+const SET_FIELD_OPERATOR = 'set';
+const isSetFieldCommand = value => !!value && typeof value === 'object' &&
+  value.operator === SET_FIELD_OPERATOR && Array.isArray(value.operands) && value.operands.length === 1;
 class MemoryDb {
-  constructor(data = {}, inTransaction = false) { this.data = data; this.inTransaction = inTransaction; }
+  constructor(data = {}, inTransaction = false) {
+    this.data = data; this.inTransaction = inTransaction;
+    this.command = { set: value => ({ operator: SET_FIELD_OPERATOR, operands: [clone(value)] }) };
+  }
   collection(name) {
     if (!this.data[name]) this.data[name] = {};
     const values = this.data[name];
@@ -54,7 +61,17 @@ class MemoryDb {
             error.code = 'INVALID_PARAM';
             throw error;
           }
-          values[key] = { ...values[key], ...clone(data) };
+          const next = { ...values[key] };
+          for (const [field, value] of Object.entries(data)) {
+            if (isSetFieldCommand(value)) { next[field] = clone(value.operands[0]); continue; }
+            if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+              if (!Object.keys(value).length) continue;
+              next[field] = { ...(next[field] || {}), ...clone(value) };
+              continue;
+            }
+            next[field] = clone(value);
+          }
+          values[key] = next;
           return { updated: 1 };
         },
         remove: async () => { delete values[key]; }

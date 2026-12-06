@@ -21,6 +21,14 @@
         <button class="danger" loading="{{cancelling}}" disabled="{{cancelling}}" bindtap="retryCancel">重试取消</button>
       </view>
     </view>
+    <view wx:if="{{mvpCancelCheckVisible || mvpCancelCheckResult || mvpCancelNotice}}" class="card">
+      <view class="subtitle">验证无权取消（仅本轮测试）</view>
+      <view class="small muted gap">仅对当前已加载的本轮 A 项目安排（有效 / 第 1 版）发送一次固定取消请求，预期服务端 NO_ACCESS；不改变正常取消页权限。</view>
+      <button wx:if="{{mvpCancelCheckVisible && !mvpCancelCheckResult}}" class="secondary" bindtap="verifyCancelDenied" loading="{{mvpCancelBusy}}" disabled="{{mvpCancelBusy}}">发送一次验证请求</button>
+      <view wx:if="{{mvpCancelNotice}}" class="small gap">{{mvpCancelNotice}}</view>
+      <view wx:if="{{mvpCancelCheckResult}}" class="small gap">{{mvpCancelCheckResult}}</view>
+      <view wx:if="{{mvpCancelRequestId}}" class="small muted id-text">提交编号：{{mvpCancelRequestId}}</view>
+    </view>
     <view class="actions" wx:if="{{canManage && schedule.status === 'active' && !(pendingCancel && pendingCancel.state === 'unknown')}}">
       <button class="secondary" bindtap="edit">调整安排</button>
       <button wx:if="{{schedule.mode === 'cloud'}}" class="danger" loading="{{cancelling}}" disabled="{{cancelling}}" bindtap="cancel">取消安排</button>

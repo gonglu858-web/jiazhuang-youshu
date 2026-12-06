@@ -1,0 +1,19 @@
+{
+  "pages": [
+    "pages/storage-check/index"
+  ],
+  "subPackages": [
+    {
+      "root": "pages/native-g1",
+      "pages": [
+        "index"
+      ]
+    }
+  ],
+  "window": {
+    "navigationBarTitleText": "存储隔离验证（默认关闭）",
+    "navigationBarBackgroundColor": "#ffffff",
+    "backgroundColor": "#ffffff"
+  },
+  "_note": "独立测试小程序包：主包只保留原隔离验证页（既有 R4 路由断言零改动）；新增默认关闭的 G1 七步原生页以 subPackages 注册，路由 pages/native-g1/index，按官方分包引用原则可 require 主包 g1-config.js。不接生产首页；本轮不部署、不预览、不上传。"
+}

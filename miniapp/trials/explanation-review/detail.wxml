@@ -1,0 +1,19 @@
+<view class="page">
+  <view wx:if="{{detail}}" class="card">
+    <view class="title">{{detail.title}}</view><view>{{detail.location}} · 第 {{detail.version}} 版</view>
+    <block wx:if="{{detail.version === 1}}">
+      <view>无需整改</view><view>检查说明：{{s.note}}</view><view>依据：{{s.basis}}</view>
+      <button disabled="{{saving || saved || error}}" bindtap="save">提交无需整改说明</button>
+    </block>
+    <block wx:elif="{{detail.version === 2}}">
+      <view>管家说明：{{detail.note}}</view><view>依据：{{detail.basis}}</view><view>异议原因：{{s.reason}}</view>
+      <button disabled="{{saving || saved || error}}" bindtap="save">仍有异议，提交意见</button>
+    </block>
+    <block wx:elif="{{detail.version === 3}}">
+      <view>主业主的异议：{{detail.reason}}</view><view>复查结论：需整改</view>
+      <view>说明：{{s.newNote}}</view><view>依据：{{s.newBasis}}</view>
+      <button disabled="{{saving || saved || error}}" bindtap="save">保存复查结论</button>
+    </block>
+  </view>
+  <view wx:if="{{saved}}">已保存，请返回待办。</view><view wx:if="{{error}}">{{error}}</view>
+</view>

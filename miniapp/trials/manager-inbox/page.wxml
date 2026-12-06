@@ -1,0 +1,8 @@
+<view class="page">
+  <button wx:if="{{!entering}}" type="primary" bindtap="enterProject">虚构测试项目 · 1ce5dd</button>
+  <view wx:if="{{entering && !canViewManagerTasks && !error}}">正在核对管家身份…</view>
+  <view wx:if="{{projectName}}" class="title">{{projectName}}</view>
+  <include src="./manager-tasks.wxml"/>
+  <view wx:if="{{hasMore && canViewManagerTasks}}" class="muted">仅显示首屏。</view>
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+</view>

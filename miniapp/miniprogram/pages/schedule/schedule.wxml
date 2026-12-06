@@ -1,5 +1,6 @@
 <view class="page">
   <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{lastRequestIdForReview}}" class="small muted id-text">本次提交编号（供管理端回读）：{{lastRequestIdForReview}}</view>
   <block wx:if="{{project || !isEdit}}">
     <view wx:if="{{mode === 'local'}}" class="notice">本地虚构示例 · 保存仅影响本机。每天可分别安排多个工种。</view>
     <view wx:if="{{mode === 'cloud'}}" class="notice">云端保存 · 所有项目成员可见。</view>
@@ -9,6 +10,7 @@
       <view class="label">施工工种</view><picker range="{{trades}}" value="{{tradeIndex}}" bindchange="changeTrade"><view class="field">{{form.trade}} ▾</view></picker>
       <view class="label">施工阶段</view><picker range="{{stages}}" value="{{stageIndex}}" bindchange="changeStage"><view class="field">{{form.stage}} ▾</view></picker>
       <view class="label">主要上传责任人</view><picker range="{{workers}}" range-key="name" value="{{workerIndex}}" bindchange="changeWorker"><view class="field">{{workers[workerIndex].name}} ▾</view></picker><view class="small muted gap">同工种其他已加入的师傅也可补充当日记录。</view>
+      <view wx:if="{{isEdit && mode === 'cloud'}}" class="small muted gap">更换责任人将作为“改派”单独提交（需填写原因）；与其他修改请分开保存。</view>
       <view class="label">施工开始日期</view><picker mode="date" value="{{form.start}}" data-field="start" bindchange="input"><view class="field">{{form.start}} ▾</view></picker>
       <view class="label">施工结束日期（包含当天）</view><picker mode="date" value="{{form.end}}" data-field="end" bindchange="input"><view class="field">{{form.end}} ▾</view></picker>
       <view class="label">预计完成日期</view><picker mode="date" value="{{form.expected}}" data-field="expected" bindchange="input"><view class="field">{{form.expected}} ▾</view></picker>

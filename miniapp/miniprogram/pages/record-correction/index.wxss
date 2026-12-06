@@ -1,0 +1,3 @@
+.evidence { border-top: 1rpx solid #dde5f2; padding-top: 14rpx; }
+.correction-image { width: 100%; height: 310rpx; }
+.correction-video { width: 100%; margin-top: 12rpx; }

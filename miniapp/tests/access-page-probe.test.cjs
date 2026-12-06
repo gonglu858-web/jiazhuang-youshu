@@ -44,6 +44,25 @@ const DEFAULT_WX = {
   setStorageSync: () => {}
 };
 
+// 本轮普通预览窄入口的「默认关闭」替身：供既有页面用例保持零副作用。
+// 正向、存储保护与真实分类由 tests/schedule-mvp-preview-check.test.cjs 使用真实模块验证。
+const MVP_CHECK_DISABLED = {
+  gate: () => ({ allowed: false, reason: '本轮测试配置未开启。' }),
+  isRoundProject: () => false,
+  isMainProject: () => false,
+  isWorkerOfMain: () => false,
+  validMaintenanceResult: () => false,
+  callLimited: async () => { throw new Error('must not call'); }
+};
+const MVP_ATTEMPT_EMPTY = {
+  SCHEMA_STOP: 'schedule-mvp-stop-attempt/1', STOP_MODE: 'maintenance',
+  SCHEMA_CANCEL: 'schedule-mvp-cancel-attempt/1', CANCEL_ACTION: 'cancelSchedule',
+  CANCEL_REASON: '权限拒绝验证',
+  readStop: () => ({ state: 'none' }), saveStop: () => { throw new Error('must not save'); }, finishStop: () => false,
+  readCancel: () => ({ state: 'none' }), saveCancel: () => { throw new Error('must not save'); },
+  finishCancel: () => false, matchesCancel: () => false
+};
+
 function pageWith(callFunction, wxExtra = {}, proof = require('../miniprogram/config/valid-binding-proof'),
   approvalProof = require('../miniprogram/config/valid-approval-proof'),
   concurrentProof = require('../miniprogram/config/valid-concurrent-approval-proof'),
@@ -60,6 +79,8 @@ function pageWith(callFunction, wxExtra = {}, proof = require('../miniprogram/co
       name.includes('valid-approval-probe') ? require('../miniprogram/utils/valid-approval-probe') :
       name.includes('valid-binding-proof') ? proof : name.includes('member-write-probe') ? require('../miniprogram/utils/member-write-probe') :
       name.includes('env-gate') ? require('../miniprogram/utils/env-gate') :
+      name.includes('schedule-mvp-check') ? MVP_CHECK_DISABLED :
+      name.includes('schedule-mvp-attempt') ? MVP_ATTEMPT_EMPTY :
       ({ envId: 'cloud1-d8gcq5ag39d847723' }),
     getApp: () => ({ globalData: { cloudReady: true } }),
     Page: value => { definition = value; },
@@ -800,4 +821,42 @@ test('access.wxml 在项目列表、已选项目和指定管家区域显示完�
   assert.ok(content.includes('{{item.id}}'), '项目列表按钮应显示完整 item.id');
   assert.ok(content.includes('{{selectedProject.id}}'), '已选项目卡片与指定管家区域应显示完整 selectedProject.id');
   assert.ok(content.includes('id-text'), '长编号应使用允许换行的 id-text 样式');
+});
+
+// ===== 本轮普通预览窄入口：默认关闭时页面不得出现新按钮或发出新请求 =====
+
+test('普通预览窄入口在默认配置、错AppID、正式版与错身份下零发送', async () => {
+  const project = { id: 'p_synthetic_main', name: '虚构测试 · 施工安排闭环 A',
+    roles: ['管家', '师傅'], status: 'active' };
+  const variants = ['default', 'appid', 'release', 'worker', 'no-transaction'];
+  for (const variant of variants) {
+    const wxExtra = variant === 'appid' || variant === 'release'
+      ? { getAccountInfoSync: () => ({ miniProgram: {
+        appId: variant === 'appid' ? 'wx_wrong_appid' : 'wxfb4db1615ac15531',
+        envVersion: variant === 'release' ? 'release' : 'develop' } }) }
+      : {};
+    const { page, calls } = pageWith(async () => ({ result: { ok: false, code: 'NO_ACCESS', message: 'must not call' } }), wxExtra);
+    Object.assign(page.data, {
+      selectedProject: project,
+      isManager: variant !== 'worker',
+      transactionReady: variant !== 'no-transaction',
+      accountLabel: '本人账号 synthetic'
+    });
+    page.refreshMvpVisibility();
+    assert.equal(page.data.mvpCheckReady, false, variant + ' 停写入口不得可见');
+    assert.equal(page.data.mvpWorkerReady, false, variant + ' 拒绝入口不得可见');
+    await page.stopScheduleWrite();
+    await page.verifyControlProjectDenied();
+    assert.equal(calls.length, 0, variant + ' 不得发出任何云端请求');
+  }
+});
+
+test('access.wxml 的新窄入口处于环境门控内并显示项目名称与完整ID', () => {
+  assertAllHandlersGated(path.join(__dirname, '../miniprogram/pages/access/access.wxml'));
+  const content = fs.readFileSync(path.join(__dirname, '../miniprogram/pages/access/access.wxml'), 'utf8');
+  assert.ok(content.includes('bindtap="stopScheduleWrite"'), '停写按钮存在');
+  assert.ok(content.includes('bindtap="verifyControlProjectDenied"'), 'B 读取拒绝按钮存在');
+  assert.ok(content.includes('{{mvpControlProjectId}}'), 'B 目标项目编号须显示给人看');
+  assert.ok(content.includes('{{selectedProject.id}}'), '当前项目编号须显示给人看');
+  assert.ok(!content.includes("mode: 'ready'") && !content.includes('mode="ready"'), '不得提供 ready 恢复入口');
 });

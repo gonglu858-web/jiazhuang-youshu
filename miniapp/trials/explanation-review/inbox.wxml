@@ -1,0 +1,17 @@
+<view class="page">
+  <button wx:if="{{!role}}" disabled="{{busy || error}}" bindtap="enter">虚构测试项目 · 1ce5dd</button>
+  <block wx:if="{{role === '主业主' && !reported}}">
+    <view class="card">{{s.title}} · {{s.location}}。{{s.description}}</view>
+    <button disabled="{{busy || error}}" bindtap="report">登记这条文字问题</button>
+  </block>
+  <button wx:if="{{!loaded && (role === '管家' || reported)}}" disabled="{{busy || error}}" bindtap="list">{{role === '管家' ? '查看待我跟进' : '查看待我确认'}}</button>
+  <view wx:if="{{loaded}}" class="title">{{role === '管家' ? '待我跟进' : '待我确认'}}</view>
+  <view wx:if="{{loaded && !tasks.length}}">当前没有待你确认的问题。</view>
+  <view wx:for="{{tasks}}" wx:key="id" class="card">
+    <view>{{item.title}} · {{item.location}}</view>
+    <view>{{item.kind === 'assign' ? '待首次派工' : (item.kind === 'review' ? '待检查' : '待认可说明')}}</view>
+    <button wx:if="{{item.id === target && version !== 4}}" disabled="{{opened || busy || error}}" data-id="{{item.id}}" bindtap="open">打开书房问题</button>
+  </view>
+  <button wx:if="{{role === '管家' && version === 2}}" disabled="{{busy || error}}" bindtap="refreshAfterObjection">主业主已提出异议，重新查看待办</button>
+  <view wx:if="{{error}}">{{error}}</view>
+</view>

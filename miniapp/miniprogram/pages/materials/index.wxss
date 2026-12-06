@@ -1,0 +1,12 @@
+.batch-card { background: #fff; margin: 16rpx 0; padding: 20rpx; border: 1px solid #e0e7ef; text-align: left; }
+.batch-card::after { border: none; }
+.field { margin: 18rpx 0; }
+.field input, .field textarea, .field picker { background: #f5f8ff; border-radius: 12rpx; padding: 14rpx; margin-top: 8rpx; }
+.field textarea { width: auto; min-height: 88rpx; height: 112rpx; }
+.spaces { display: flex; flex-wrap: wrap; gap: 8rpx; margin-top: 8rpx; }
+.spaces button { margin: 0; padding: 0 16rpx; background: #f1f5fa; color: #30445c; font-size: 24rpx; }
+.spaces button.selected { background: #dbeaff; color: #184f9c; }
+.actions { display: flex; gap: 12rpx; }
+.thumb { width: 96rpx; height: 72rpx; border-radius: 8rpx; }
+.media-row video { width: 100%; }
+.prewrap { white-space: pre-wrap; }

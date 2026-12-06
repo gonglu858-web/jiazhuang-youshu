@@ -48,6 +48,13 @@ function createScheduleService(db, options = {}) {
   const now = options.now || (() => new Date());
   const nextId = options.id || id;
   const audit = options.audit;
+  // 占用文档的整字段赋值能力（SDK db.command.set）。普通对象更新会被 SDK 展开成点路径：
+  // 只写给出的子键、不删除未出现的键，因此取消后的日期无法靠普通对象移除。
+  // 未注入时取实际数据库的 command.set；两者都没有时占用写回安全失败，不退回避键更新。
+  const setField = options.setField !== undefined
+    ? options.setField
+    : (db && db.command && typeof db.command.set === 'function'
+      ? value => db.command.set(value) : null);
 
   function check(condition, code, message) {
     if (!condition) throw new AppError(code, message);
@@ -410,10 +417,10 @@ function createScheduleService(db, options = {}) {
   async function getScheduleContext(projectId, actor) {
     check(typeof projectId === 'string' && projectId.length < 100, 'BAD_INPUT', '项目编号无效。');
     const project = await get('projects', projectId);
-    check(project && project.status === 'active' && project.scope === 'identity-test', 'NO_ACCESS', '无法访问此测试项目。');
+    check(project?.scope === 'identity-test' && ['active', 'completed'].includes(project.status), 'NO_ACCESS', '无法访问此测试项目。');
     const member = actor.isAdmin ? null : await get('project_members', `m_${hash(`${projectId}:${actor.user._id}`).slice(0, 40)}`);
     check(actor.isAdmin || (member && member.status === 'active'), 'NO_ACCESS', '当前账号不是该项目成员。');
-    const isManager = actor.isAdmin ? false : member.roles.includes('管家');
+    const isManager = project.status === 'active' && !actor.isAdmin && member.roles.includes('管家');
     const members = await paginatedFetch('project_members', { projectId, status: 'active' });
     const workers = members
       .filter(item => item.roles.includes('师傅') && Array.isArray(item.trades) && item.trades.length > 0)
@@ -655,13 +662,13 @@ function createScheduleService(db, options = {}) {
   // 不能凭事务外的旧身份切换，也不能由不带执行人的内部调用绕过鉴权。
   // 恢复 ready 一律封闭：就绪核验/迁移流程尚未实现，普通接口不得放行，
   // 拒绝后项目必须仍停留在 maintenance（不写任何字段）。
-  async function setMaintenanceMode(projectId, mode, actor) {
+  async function setMaintenanceMode(projectId, mode, actor, source) {
     check(mode === 'ready' || mode === 'maintenance', 'BAD_INPUT', '模式须为 ready 或 maintenance。');
     if (mode === 'ready') {
       throw new AppError('MAINTENANCE_RESTORE_BLOCKED',
         '项目结构核验与迁移流程尚未接入，本接口不接受恢复可写；请联系管理员在核验完成后重新开放。');
     }
-    return transaction(async tx => {
+    const write = async tx => {
       // 事务内重新鉴权：账号仍启用、仍是对应项目的管家、项目仍有效且范围正确
       const { project } = await verifyActorInTransaction(tx, actor, projectId);
       // 幂等：已处于目标模式时不重复递增 epoch，也不产生额外写入
@@ -675,14 +682,18 @@ function createScheduleService(db, options = {}) {
         updatedAt: at(now)
       }, tx);
       return { projectId, scheduleWriteMode: mode, scheduleEpoch: (project.scheduleEpoch || 0) + 1, changed: true };
-    });
+    };
+    return source ? write(source) : transaction(write);
   }
 
   // 事务外读取项目写策略与 epoch
-  async function readProjectWriteState(projectId) {
-    const project = await get('projects', projectId);
+  function assertScheduleProjectWritable(project) {
     check(project && project.status === 'active' && project.scope === 'identity-test', 'NO_ACCESS', '项目不可用。');
     assertProjectWritable(project);
+  }
+  async function readProjectWriteState(projectId, checkProject = assertScheduleProjectWritable) {
+    const project = await get('projects', projectId);
+    checkProject(project);
     return { epoch: project.scheduleEpoch };
   }
 
@@ -799,14 +810,22 @@ function createScheduleService(db, options = {}) {
 
   // 写回：每桶写一次；空桶统一保留（写空 days）
   // T3：复用 readBucketsForKeys 已读到的存在性，不再二次读桶（每桶 1 读 1 写）
+  // 已有桶必须以整字段赋值一次写回最终 days：普通对象只会写给出的日期子键，
+  // 被取消的日期仍留在库里并继续占用。新增桶仍写普通对象（此时没有任何旧键要删）。
   async function writeBuckets(tx, projectId, bucketMap) {
     for (const [id, entry] of bucketMap) {
-      const payload = {
+      if (entry.existed) {
+        check(typeof setField === 'function', 'OCCUPANCY_WRITE_UNAVAILABLE',
+          '占用记录整字段写入能力不可用，已停止；不改用逐键更新。');
+        await update('schedule_occupancy', id,
+          { days: setField({ ...entry.days }), updatedAt: at(now) }, tx);
+        continue;
+      }
+      await add('schedule_occupancy', {
+        _id: id,
         [OCCUPANCY_SCHEMA_FIELD]: OCCUPANCY_SCHEMA_VERSION,
         projectId, trade: entry.trade, month: entry.month, days: entry.days, updatedAt: at(now)
-      };
-      if (entry.existed) await update('schedule_occupancy', id, payload, tx);
-      else await add('schedule_occupancy', { _id: id, ...payload }, tx);
+      }, tx);
     }
   }
 
@@ -958,8 +977,8 @@ function createScheduleService(db, options = {}) {
   // 采集一次前置状态：项目写策略 + 相关成员锚点/guard + 实际安排有界扫描
   // T1：first-use 也必须做真实有界扫描，不能假定没有安排
   // T5：读取锚点与 guard 之间若发生版本矛盾，按 STALE_SCAN 处理
-  async function collectPreconditions(projectId, userIds) {
-    const projectState = await readProjectWriteState(projectId);
+  async function collectPreconditions(projectId, userIds, checkProject) {
+    const projectState = await readProjectWriteState(projectId, checkProject);
     const dirs = new Map();
     for (const userId of userIds) {
       const pre = await readDirPrecondition(projectId, userId);
@@ -987,10 +1006,9 @@ function createScheduleService(db, options = {}) {
 
   // 事务内复核：先判过期（STALE_SCAN），仅在围栏确认未变时判一致性（GUARD_INCONSISTENT）
   // T1：first-use 也必须确认真实集合为空，才允许建立空目录
-  async function verifyPreconditions(tx, projectId, snapshot, userIds) {
+  async function verifyPreconditions(tx, projectId, snapshot, userIds, checkProject = assertScheduleProjectWritable) {
     const project = await get('projects', projectId, tx);
-    check(project && project.status === 'active' && project.scope === 'identity-test', 'NO_ACCESS', '项目不可用。');
-    assertProjectWritable(project);
+    checkProject(project);
     check(project.scheduleEpoch === snapshot.epoch, 'STALE_SCAN', '项目并发版本已变化，请重试。');
     for (const userId of userIds) {
       const snap = snapshot.dirs.get(userId);
@@ -1286,12 +1304,12 @@ function createScheduleService(db, options = {}) {
 
   // 移出锁定：同一事务内复核围栏/一致性/epoch 并递增（建立与创建/改派的写冲突点）
   // 仍有 active 安排时抛 WORKER_HAS_ACTIVE_SCHEDULES（业务拒绝，不触发重扫）
-  async function lockDirForRemoval(tx, projectId, userId, snapshot) {
+  async function lockDirForRemoval(tx, projectId, userId, snapshot, checkProject) {
     // 预算预检必须在首个数据写之前
     assertWithinBudget('removeMember', {});
     // 先复核项目 epoch、锚点配对与围栏（不符 → STALE_SCAN 由外层重扫）；
     // 结构问题（目录误删/错代际/重复ID）在此抛出，不得被业务拒绝掩盖
-    await verifyPreconditions(tx, projectId, snapshot, [userId]);
+    await verifyPreconditions(tx, projectId, snapshot, [userId], checkProject);
     const snap = snapshot.dirs.get(userId);
     // 仅当结构与围栏均确认无误后，才以业务原因拒绝仍有 active 安排的移出
     if (snap.scanned.length > 0) {

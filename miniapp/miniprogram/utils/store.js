@@ -1,4 +1,5 @@
-const { createSeed } = require('./seed');
+const { createSeed, addInspectionDemo, STAGES } = require('./seed');
+const { addStageDemo } = require('./stage-demo');
 const KEY = 'renovation-native-local-v1';
 
 function read() {
@@ -11,7 +12,7 @@ function read() {
   if (stored.schema !== 1 || !Array.isArray(stored.records) || !Array.isArray(stored.schedules)) {
     throw new Error('本地示例数据格式无法读取，请从项目列表重置示例。');
   }
-  return JSON.parse(JSON.stringify(stored));
+  return addInspectionDemo(addStageDemo(JSON.parse(JSON.stringify(stored)), STAGES));
 }
 
 function write(state) {

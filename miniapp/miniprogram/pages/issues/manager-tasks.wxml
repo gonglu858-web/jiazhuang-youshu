@@ -1,0 +1,18 @@
+<view wx:if="{{canViewManagerTasks}}" class="card section">
+  <button wx:if="{{!managerOpen}}" class="secondary" bindtap="openManagerTasks">查看待我跟进</button>
+  <block wx:else>
+    <view class="subtitle">待我跟进</view>
+    <button wx:if="{{managerLoaded && !managerError}}" class="secondary" disabled="{{managerBusy}}" data-list="manager" bindtap="refreshTaskList">刷新待我跟进</button>
+    <view wx:for="{{managerTasks}}" wx:key="id" class="card gap" data-id="{{item.id}}" bindtap="openManagerDetail">
+      <view class="subtitle">{{item.title}}</view>
+      <view class="small muted gap">位置：{{item.location}}</view>
+      <view wx:if="{{item.kind === 'review'}}">{{item.isRecheck === true ? '待管家复查' : '待检查'}}</view>
+      <view wx:elif="{{item.kind === 'assign'}}">待首次派工</view>
+      <view wx:else>第 {{item.round}} 轮已退回，待重新派工</view>
+    </view>
+    <view wx:if="{{managerBusy}}" class="small muted gap">载入中…</view>
+    <button wx:elif="{{managerError}}" class="secondary" bindtap="loadManagerTasks">{{managerError}}</button>
+    <button wx:elif="{{managerCursor}}" class="secondary" bindtap="loadManagerTasks">加载更多待我跟进</button>
+    <view wx:elif="{{managerLoaded && !managerTasks.length}}" class="small muted gap">当前没有待你跟进的问题。</view>
+  </block>
+</view>

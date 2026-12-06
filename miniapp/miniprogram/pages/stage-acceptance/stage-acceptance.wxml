@@ -1,0 +1,196 @@
+<view class="page">
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{cloudMode && reading}}" class="small muted">正在读取项目验收记录…</view>
+  <button wx:if="{{cloudMode && error && !reading}}" class="secondary" disabled="{{busy}}" bindtap="refresh">重新读取验收</button>
+  <view wx:if="{{trialClosure}}" class="card">
+    <view class="subtitle">{{project.name}} · {{stageName}} 01 收尾</view>
+    <view>本批业务已到期。批号 {{trialBatchId}} · {{name}}</view>
+    <view>阶段验收 · {{trialClosure.stage === 'maintenance' ? '已停写' : '待收回写入'}}</view>
+    <view>施工安排 · {{trialClosure.schedule === 'maintenance' ? '已停写' : trialClosure.schedule === 'ready' ? '仍可写' : '待核实'}}</view>
+    <view>问题 · {{trialClosure.issue === 'maintenance' ? '已停写' : trialClosure.issue === 'ready' ? '仍可写' : '待核实'}}</view>
+    <button disabled="{{busy || reading}}" bindtap="stopOwnerReview">{{trialClosure.stage === 'maintenance' ? '再次核对停写' : '结束本批并收回阶段写入'}}</button>
+    <view wx:if="{{notice}}" class="notice">{{notice}}</view>
+  </view>
+  <block wx:if="{{stage}}">
+    <view class="notice">{{cloudMode ? '项目验收' : '本机示例'}} · {{project.name}} · {{name}}</view>
+    <view class="row"><view class="title">{{finalStage ? stageName : stageName + '阶段验收'}}</view><view class="badge">{{statusText}}</view></view>
+    <view wx:if="{{notice}}" class="notice gap">{{notice}}</view>
+    <view wx:if="{{todoVersion && !reading && todoVersion !== stage.version}}" class="notice gap">首页事项为第 {{todoVersion}} 版，当前已更新到第 {{stage.version}} 版。</view>
+    <button wx:if="{{canStopOwnerReview}}" class="secondary" disabled="{{busy || reading}}" bindtap="stopOwnerReview">结束本次续验并停写</button>
+    <view wx:if="{{finalStage && prerequisites}}" class="card section">
+      <view class="subtitle">竣工条件</view>
+      <view wx:if="{{!prerequisites.phases.length}}" class="small gap">前十个施工阶段已有主业主通过记录。</view>
+      <view wx:for="{{prerequisites.phases}}" wx:key="*this" class="small gap">缺少主业主通过记录 · {{item}}</view>
+      <view wx:if="{{prerequisites.materials.state === 'unavailable'}}" class="notice gap">材料批次来源不可用，暂不能核实应确认批次。</view>
+      <view wx:if="{{prerequisites.materials.state === 'zero'}}" class="small gap">已核实本项目没有应确认材料批次。</view>
+      <view wx:if="{{prerequisites.materials.state === 'confirmed'}}" class="small gap">应确认材料批次已全部确认。</view>
+      <view wx:for="{{prerequisites.materials.batches}}" wx:key="id" class="small gap">{{item.name}} · {{item.label}}</view>
+    </view>
+    <view class="card section">
+      <view class="subtitle">{{finalStage ? '项目全部问题' : '本阶段关联问题'}}</view>
+      <block wx:if="{{cloudMode && stageName === '保洁'}}">
+        <view wx:if="{{cleaningTrial}}" class="small muted gap">本批问题登记已停写。发现划伤等施工问题，请现场拍照保留证据，暂停通过，交管家另行登记处理并关联「保洁」。</view>
+        <view wx:else class="small muted gap">发现划伤等施工问题，请返回本项目问题列表，由有登记权限的成员在「登记问题」现场拍照，关联阶段选「保洁」，交管家协调整改。</view>
+      </block>
+      <view wx:if="{{openCount}}" class="small gap">还有 {{openCount}} 项问题待核对或处理，暂不能通过阶段验收。</view>
+      <view wx:elif="{{!issues.length}}" class="small gap">当前没有阻止通过的问题。</view>
+      <view wx:for="{{issues}}" wx:key="id">
+        <view wx:if="{{pilotMode}}" class="small gap">{{item.title}} · {{item.reason}}</view>
+        <block wx:else>
+          <view wx:if="{{cleaningTrial}}" class="small gap">{{item.title}} · {{item.reason}}</view>
+          <button wx:else class="link" data-id="{{item.id}}" bindtap="toggleIssue">{{item.title}} · {{cloudMode ? item.reason : item.statusText}}</button>
+        </block>
+        <block wx:if="{{issueId === item.id}}">
+          <block wx:if="{{project.status !== 'completed' && manager && item.unclassified}}">
+            <picker range="{{localStages}}" bindchange="selectLocalStage"><view class="field">{{localStage || '待核对，请选择阶段或无关联阶段'}}</view></picker>
+            <button disabled="{{busy || !localStage}}" data-action="classify" bindtap="processIssue">保存问题阶段</button>
+          </block>
+          <view wx:for="{{item.history}}" wx:for-item="entry" wx:key="version" class="readonly gap">
+            <view>第 {{entry.version}} 版 · {{entry.by}}</view><view>{{entry.note}}</view>
+            <view wx:if="{{entry.basis}}">依据：{{entry.basis}}</view>
+          </view>
+          <block wx:if="{{project.status !== 'completed' && owner && item.status === 'awaiting_owner'}}">
+            <button class="secondary" disabled="{{busy}}" data-action="agree" bindtap="processIssue">认可本版说明，结束此问题</button>
+            <textarea class="field gap" value="{{issueNote}}" bindinput="inputIssueNote" maxlength="1000" placeholder="如有异议，请填写原因"/>
+            <button class="secondary" disabled="{{busy || !issueNote}}" data-action="object" bindtap="processIssue">仍有异议，交管家复查</button>
+          </block>
+          <block wx:if="{{project.status !== 'completed' && manager && item.status === 'checking'}}">
+            <textarea class="field gap" value="{{issueNote}}" bindinput="inputIssueNote" maxlength="1000" placeholder="填写复查后的无需整改说明"/>
+            <textarea class="field gap" value="{{basis}}" bindinput="inputBasis" maxlength="1000" placeholder="填写复查依据"/>
+            <button class="secondary" disabled="{{busy}}" data-action="explain" bindtap="processIssue">提交说明供主业主确认</button>
+          </block>
+        </block>
+      </view>
+    </view>
+    <view wx:if="{{cloudMode && hasPending}}" class="card">
+      <view>本机保留了一笔验收提交，请先核对本阶段进度。</view>
+      <view wx:if="{{pendingMediaText}}" class="small gap">{{pendingMediaText}}</view>
+      <view wx:if="{{trialMissingNotice}}" class="small gap">{{trialMissingNotice}}</view>
+      <block wx:if="{{receiptConflict}}">
+        <view>{{receiptConflict}}</view>
+        <button disabled="{{busy || reading}}" bindtap="refresh">重新核对原笔</button>
+      </block>
+      <block wx:elif="{{canEndRejectedAccept}}">
+        <view>{{cloudActions.arrange ? '服务已拒绝原笔通过，本轮退回已保存。核对后可安排返工。' : '服务已拒绝这笔通过。核对原笔后，可重新作出验收决定。'}}</view>
+        <view wx:if="{{cloudActions.arrange && reworkInstruction}}" class="small gap">{{reworkInstruction}}</view>
+        <button disabled="{{busy || reading}}" bindtap="endRejectedAccept">{{cloudActions.arrange ? '核对原笔并打开返工安排' : '核对原笔并返回验收决定'}}</button>
+      </block>
+      <block wx:elif="{{waitingWaterDecisionWindow}}">
+        <view>原笔防水决定已保留，重新获准后可按原编号续交。</view>
+        <button disabled="{{busy || reading}}" bindtap="refresh">重新核对原笔</button>
+      </block>
+      <block wx:elif="{{!stalePending && cloudWritable}}">
+        <block wx:if="{{pendingBlockedByIssues}}">
+          <view>{{finalStage ? '请先处理上方竣工门槛，原笔验收已保留。' : '请先处理上方关联问题。若已在其他手机处理，可重新核对。'}}</view>
+          <button disabled="{{busy || reading}}" bindtap="refresh">{{finalStage ? '重新核对竣工门槛' : '重新核对关联问题'}}</button>
+        </block>
+        <button wx:else disabled="{{busy || reading}}" bindtap="continueCloud">继续原笔验收</button>
+      </block>
+      <button wx:elif="{{awaitingAcceptVersion}}" disabled="{{busy || reading}}" bindtap="refresh">重新核对原笔</button>
+      <button wx:if="{{canDiscard}}" disabled="{{busy || reading}}" bindtap="discardCloud">撤下本机草稿</button>
+    </view>
+    <view wx:if="{{project.status === 'completed'}}" class="notice">项目已完工，施工及验收记录可查看。</view>
+    <view wx:elif="{{cloudMode && !reading && !cloudWritable}}" class="notice">阶段验收已停写，当前可查看历史。</view>
+    <view wx:if="{{trialReworkReadback && !reading}}" class="card prewrap">{{reworkInstruction}}</view>
+    <view wx:if="{{canApply || canInspect || canArrange || canDecide}}" class="card">
+      <view class="subtitle">{{canApply ? '师傅完工申请' : canInspect ? '管家现场检查' : canArrange ? '安排返工' : '主业主验收'}}</view>
+      <view wx:if="{{reworkInstruction}}" class="prewrap gap">{{reworkInstruction}}</view>
+      <button wx:for="{{reworkEvidence}}" wx:key="version" class="link" data-version="{{item.version}}" bindtap="showReworkEvidence" disabled="{{busy || reading}}">查看第 {{item.version}} 版{{item.label}}</button>
+      <block wx:if="{{water && canInspect}}">
+        <view wx:if="{{nodeForm}}" class="label">{{correctVersion ? '更正节点' : '当前节点'}} · {{nodeForm.label}}</view>
+        <view wx:if="{{nodeForm && !correctVersion}}" class="small muted">现场完成时保存，{{cloudMode ? '服务器' : '本机'}}记录本次节点时间。</view>
+        <view wx:if="{{nodeForm.earliest}}" class="small">按整秒操作，最早可在 {{nodeForm.earliest}}（北京时间）记录满 {{nodeForm.hours}} 小时的结果。发现渗漏可立即记录。</view>
+        <view wx:if="{{nodeForm.refill}}" class="notice">修复后重新注水，从此刻重新计满 72 小时。原失败记录及照片可在下方历史查看。</view>
+        <radio-group wx:if="{{nodeForm.hours}}" bindchange="chooseOutcome">
+          <label><radio value="passed" checked="{{outcome === 'passed'}}" disabled="{{busy}}"/>通过</label>
+          <label><radio value="failed" checked="{{outcome === 'failed'}}" disabled="{{busy}}"/>未通过（渗漏）</label>
+        </radio-group>
+        <view wx:if="{{nodeForm.index === 3}}" class="notice">填写第二遍防水的施工范围、关键部位和防水层完成情况。</view>
+        <view wx:if="{{!nodeForm}}" class="notice">四个节点均已完成。逐项核对九项清单，送审复用第二遍防水完成的现场照片。</view>
+        <picker wx:if="{{!trialWindow && water.editable.length && !media.length}}" range="{{water.editable}}" range-key="label" bindchange="pickCorrection" disabled="{{busy}}"><view class="link">选择已记录的节点进行更正</view></picker>
+        <block wx:if="{{correctVersion}}">
+          <view>更正第 {{correctVersion}} 版，原记录保留。请填写原因并重新拍照。</view>
+          <textarea value="{{reason}}" bindinput="inputReason" class="field" placeholder="更正原因" maxlength="1000" disabled="{{busy}}"/>
+          <button class="link" bindtap="cancelCorrection" disabled="{{busy}}">取消更正</button>
+        </block>
+      </block>
+      <block wx:if="{{canApply || (canInspect && (!water || nodeForm))}}">
+        <view wx:if="{{trialWindow}}" class="small muted gap">本次现场核对请拍摄三张照片。</view>
+        <view wx:elif="{{pilotMode}}" class="small muted gap">本批请现场拍摄 3～9 张照片，{{photoGuide}}。</view>
+        <view wx:else class="small muted gap">请现场拍摄 3～9 张照片，{{photoGuide}}。可补充不超过 60 秒的视频。</view>
+        <view class="actions">
+          <button class="secondary" disabled="{{busy || (trialWindow && media.length >= 3)}}" data-type="image" bindtap="capture">拍现场照片</button>
+          <button wx:if="{{!trialWindow && !pilotMode}}" class="secondary" disabled="{{busy}}" data-type="video" bindtap="capture">录补充视频</button>
+        </view>
+        <view wx:for="{{media}}" wx:key="id" class="row">
+          <image wx:if="{{item.type === 'image'}}" class="evidence" mode="aspectFill" src="{{item.path}}" data-path="{{item.path}}" bindtap="preview"/>
+          <video wx:else class="clip" src="{{item.path}}" controls/>
+          <text>{{item.capturedAt}}</text><button class="link" disabled="{{busy}}" data-id="{{item.id}}" bindtap="remove">移除</button>
+        </view>
+      </block>
+      <block wx:if="{{canInspect && (!water || !nodeForm)}}">
+        <view class="label">逐项核对{{stageName}}清单</view>
+        <checkbox-group bindchange="check">
+          <label wx:for="{{checks}}" wx:key="*this" class="check"><checkbox value="{{index}}" checked="{{checkedFlags[index]}}" disabled="{{busy}}"/>{{item}}</label>
+        </checkbox-group>
+      </block>
+      <block wx:if="{{finalStage && canInspect}}">
+        <view class="label">交付物品及数量（每行一项）</view>
+        <view class="small muted">按下方格式填写：</view>
+        <view class="small muted">门禁卡：2</view>
+        <view class="small muted">钥匙：3</view>
+        <textarea class="field" value="{{handover.items}}" data-key="items" bindinput="inputHandover" placeholder="物品：数量" disabled="{{busy}}" maxlength="1000"/>
+        <view wx:if="{{handoverErrors.items}}" class="error">{{handoverErrors.items}}</view>
+        <view class="label">交付日期</view>
+        <input class="field" value="{{handover.date}}" data-key="date" bindinput="inputHandover" placeholder="年-月-日，例如 2026-12-05" disabled="{{busy}}" maxlength="10"/>
+        <picker mode="date" data-key="date" bindchange="inputHandover" disabled="{{busy}}"><view class="small link">选择交付日期</view></picker>
+        <view wx:if="{{handoverErrors.date}}" class="error">{{handoverErrors.date}}</view>
+        <view class="label">参与人员</view>
+        <input class="field" value="{{handover.people}}" data-key="people" bindinput="inputHandover" disabled="{{busy}}" maxlength="300"/>
+        <view wx:if="{{handoverErrors.people}}" class="error">{{handoverErrors.people}}</view>
+      </block>
+      <view wx:if="{{finalStage}}" class="label">{{canInspect ? '竣工验收说明' : '最终验收意见或退回原因'}}</view>
+      <view wx:else class="label">{{nodeForm ? (nodeForm.index === 3 ? '第二遍防水施工说明' : nodeForm.index === 2 ? '回填情况与现场说明' : '水位、现场情况与检查说明') : canApply ? '施工完成说明' : canInspect ? '检查说明或退回原因' : canArrange ? '返工安排' : '未通过原因（通过时无需填写）'}}</view>
+      <view wx:if="{{finalStage && canDecide}}" class="small muted">填写退回原因，再点「退回管家补充资料」。</view>
+      <textarea class="field" value="{{note}}" bindinput="inputNote" placeholder="{{finalStage && canDecide ? '例如：请补记客厅遥控器数量' : ''}}" disabled="{{busy}}" maxlength="1000"/>
+      <button wx:if="{{canApply}}" class="primary" disabled="{{busy}}" data-action="apply" bindtap="submit">申请{{stageName}}验收</button>
+      <block wx:if="{{canInspect}}">
+        <button wx:if="{{nodeForm}}" class="primary" disabled="{{busy}}" data-action="{{correctVersion ? 'waterCorrect' : 'waterNode'}}" bindtap="submit">{{correctVersion ? '保存节点更正' : '保存防水节点'}}</button>
+        <button wx:else class="primary" disabled="{{busy || completionBlocked || (water && !water.ready)}}" data-action="submit" bindtap="submit">提交主业主验收</button>
+        <button wx:if="{{!trialWindow && !finalStage}}" class="secondary" disabled="{{busy}}" data-action="sendBack" bindtap="submit">退回师傅继续施工</button>
+      </block>
+      <button wx:if="{{canArrange}}" class="primary" disabled="{{busy}}" data-action="arrange" bindtap="submit">保存返工安排并交师傅</button>
+      <block wx:if="{{canDecide}}">
+        <view wx:if="{{water && !(cloudMode ? cloudActions.accept : waterApprovalReady)}}" class="notice">防水送审依据待核实，可填写原因退回管家。</view>
+        <button wx:if="{{!trialWindow || cloudActions.accept}}" class="primary" disabled="{{busy || completionBlocked || openCount > 0 || (water && !(cloudMode ? cloudActions.accept : waterApprovalReady))}}" data-action="accept" bindtap="submit">{{finalStage ? '确认竣工交付并完工' : '确认阶段验收通过'}}</button>
+        <button wx:if="{{!trialWindow || cloudActions.reject}}" class="secondary" disabled="{{busy}}" data-action="reject" bindtap="submit">{{finalStage ? '退回管家补充资料' : '未通过，交管家安排'}}</button>
+      </block>
+    </view>
+    <view wx:if="{{owner && submittedBySelf}}" class="notice warning">本次验收由当前账号提交，须由另一位具有主业主资格的账号确认。</view>
+    <view wx:if="{{stage.history.length}}" class="subtitle">验收历史</view>
+    <view wx:for="{{stage.history}}" wx:key="version" id="stage-history-{{item.version}}" class="card gap">
+      <view class="label">第 {{item.version}} 版 · {{item.label}}</view>
+      <view class="small muted">{{item.by}}（{{item.role}}） · {{cloudMode ? item.atText : item.at}}</view>
+      <view wx:if="{{item.note}}" class="prewrap gap">{{item.note}}</view>
+      <view wx:if="{{item.handover}}" class="readonly gap">
+        <view>交付日期 · {{item.handover.date}}</view>
+        <view>参与人员 · {{item.handover.people}}</view>
+        <view class="prewrap">交付物品及数量&#10;{{item.handover.items}}</view>
+      </view>
+      <view wx:if="{{item.outcome}}">闭水结果 · {{item.outcome === 'passed' ? '通过' : '未通过（渗漏）'}}</view>
+      <view wx:if="{{item.correctVersion}}">更正第 {{item.correctVersion}} 版 · {{item.reason}}</view>
+      <view wx:if="{{item.correctVersion}}">原节点发生时间 · {{item.occurredText}}</view>
+      <view wx:if="{{item.evidenceVersion}}">复用第 {{item.evidenceVersion}} 版防水现场照片</view>
+      <view wx:for="{{item.checks}}" wx:for-item="checkText" wx:key="*this" class="small gap">已核对 · {{checkText}}</view>
+      <view wx:for="{{item.media}}" wx:for-item="file" wx:key="id">
+        <block wx:if="{{cloudMode}}">
+          <button wx:if="{{!trialWindow || (trialViewer && (stageName !== '砌墙' || index === 0))}}" class="link" data-id="{{file.id}}" data-version="{{item.version}}" bindtap="openCloudMedia">查看{{file.type === 'image' ? '现场照片' : '现场视频'}} {{index + 1}}</button>
+          <video wx:if="{{playing && playing.version === item.version && playing.mediaId === file.id}}" class="clip" src="{{playing.url}}" controls/>
+        </block>
+        <image wx:elif="{{file.type === 'image'}}" src="{{file.path}}" data-path="{{file.path}}" bindtap="preview" class="evidence" mode="aspectFill"/>
+        <video wx:else src="{{file.path}}" controls class="clip"/>
+        <text class="small muted">{{file.type === 'image' ? '拍摄' : '录制'}}时间 {{file.capturedAt}}</text>
+      </view>
+    </view>
+  </block>
+</view>

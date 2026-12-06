@@ -16,6 +16,9 @@ function baseRequire(name, storeData, calls, extra = {}) {
     };
   }
   if (name.includes('business')) return require('../miniprogram/utils/business');
+  if (name.endsWith('/material-local') || name.endsWith('/extra-local')) return require('../miniprogram/utils/' + name.split('/').pop());
+  if (name.endsWith('/primary-owner-home')) return require('../miniprogram/utils/primary-owner-home');
+  if (name.endsWith('/pilot-admission')) return require('../miniprogram/utils/pilot-admission');
   if (name.includes('seed')) return require('../miniprogram/utils/seed');
   if (name.includes('date')) return require('../miniprogram/utils/date');
   if (name.includes('ui')) {
@@ -30,6 +33,8 @@ function baseRequire(name, storeData, calls, extra = {}) {
       }
     };
   }
+  if (name.includes('schedule-mvp-check')) return require('../miniprogram/utils/schedule-mvp-check');
+  if (name.includes('schedule-mvp-attempt')) return require('../miniprogram/utils/schedule-mvp-attempt');
   if (name.includes('schedule-client')) {
     if (extra.scheduleClient) return extra.scheduleClient;
     return {
@@ -38,9 +43,24 @@ function baseRequire(name, storeData, calls, extra = {}) {
       getSchedule: async () => { throw new Error('should not call'); },
       listScheduleRevisions: async () => ({ revisions: [] }),
       createSchedule: async () => { throw new Error('should not call'); },
-      updateSchedule: async () => { throw new Error('should not call'); }
+      updateSchedule: async () => { throw new Error('should not call'); },
+      cancelSchedule: async () => { throw new Error('should not call'); },
+      reassignSchedule: async () => { throw new Error('should not call'); }
     };
   }
+  if (name.includes('schedule-session')) {
+    if (extra.session) return extra.session;
+    return {
+      entryState: () => ({ allowed: false, reason: '施工安排试点入口未开启。' }),
+      enter: async () => { throw new Error('试点不可用'); },
+      ensure: async () => { throw new Error('试点不可用'); },
+      peek: () => null,
+      clear: () => {}
+    };
+  }
+  if (name.endsWith('/stage-acceptance')) return require('../miniprogram/utils/stage-acceptance');
+  if (name.includes('pending-request')) return require('../miniprogram/utils/pending-request');
+  if (name.includes('env-gate')) return require('../miniprogram/utils/env-gate');
   return {};
 }
 
@@ -86,16 +106,27 @@ function withRealClient(extra, callFunction) {
 function buildContext(extra = {}) {
   const storeData = createSeed(TODAY);
   const calls = [];
+  const storage = extra.storage || new Map();
+  extra.storage = storage;
+  const storageApi = {
+    getStorageSync: key => (storage.has(key) ? storage.get(key) : ''),
+    setStorageSync: (key, value) => { if (extra.failStorageWrite) throw new Error('storage unavailable'); storage.set(key, value); },
+    removeStorageSync: key => { storage.delete(key); }
+  };
+  // 真实 pending-request 模块运行在 Node 作用域，存储与账号信息经 global.wx 访问。
+  global.wx = Object.assign({}, global.wx, storageApi, {
+    getAccountInfoSync: () => ({ miniProgram: { appId: 'wxfb4db1615ac15531', envVersion: 'develop' } })
+  });
   return {
     require: name => (extra.require ? extra.require(name) : baseRequire(name, storeData, calls, extra)),
     Page: value => { extra.definition = value; },
     wx: {
-      getStorageSync: () => null,
-      setStorageSync: () => {},
+      ...storageApi,
       getAccountInfoSync: () => ({ miniProgram: { appId: 'wxfb4db1615ac15531', envVersion: 'develop' } }),
       showToast: args => { calls.push({ type: 'toast', ...args }); },
       showModal: args => { calls.push({ type: 'modal', ...args }); },
       navigateBack: () => { calls.push({ type: 'navigateBack' }); },
+      navigateTo: args => { calls.push({ type: 'navigate', ...args }); },
       previewImage: () => {},
       cloud: { callFunction: async args => { calls.push(args); return extra.callFunction ? extra.callFunction(args) : { result: { ok: false, code: 'ENTRY_DISABLED' } }; } }
     },
@@ -121,6 +152,13 @@ function loadScheduleDetailPage(extra = {}) {
 function loadProjectPage(extra = {}) {
   const ctx = buildContext(extra);
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../miniprogram/pages/project/project.js'), 'utf8'), ctx);
+  const page = { ...extra.definition, data: { ...extra.definition.data }, setData(values) { Object.assign(this.data, values); }, ctx };
+  return { definition: extra.definition, calls: ctx.calls, page };
+}
+
+function loadIndexPage(extra = {}) {
+  const ctx = buildContext(extra);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../miniprogram/pages/index/index.js'), 'utf8'), ctx);
   const page = { ...extra.definition, data: { ...extra.definition.data }, setData(values) { Object.assign(this.data, values); }, ctx };
   return { definition: extra.definition, calls: ctx.calls, page };
 }
@@ -681,4 +719,603 @@ test('real client: cancel retry after lost response reuses full snapshot and ign
   } finally {
     extra.restore();
   }
+});
+
+// ========== 施工安排试点：业务入口分流、未决提交持久化与恢复 ==========
+
+const TARGET_ENV = 'cloud1-d8gcq5ag39d847723';
+const PENDING_KEY = 'schedule.pending.v1';
+
+function businessSession(userId = 'u_manager', projectId = 'p_cloud', extraProjects = []) {
+  const projects = [{ id: projectId, name: '虚构试点项目', roles: ['管家'] }, ...extraProjects];
+  const info = () => ({ userId, isAdmin: false, envId: TARGET_ENV, projects });
+  return {
+    entryState: () => ({ allowed: true, reason: '', envId: TARGET_ENV }),
+    enter: async () => info(),
+    ensure: async () => info(),
+    peek: () => info(),
+    clear: () => {}
+  };
+}
+
+function businessClient(overrides = {}) {
+  const calls = [];
+  const client = {
+    checkEntry: () => ({ allowed: true, envId: TARGET_ENV }),
+    getScheduleContext: async () => ({ project: { id: 'p_cloud', name: '虚构试点项目' }, trades: ['水电'], workers: [{ userId: 'u_worker', label: '师傅甲', trades: ['水电'] }], isManager: true }),
+    getSchedule: async () => ({ schedule: { id: 's_1', trade: '水电', stage: '水电隐蔽工程', workerUserId: 'u_worker', startDate: '2026-10-01', endDate: '2026-10-03', expectedDate: '2026-10-03', restDays: [], content: '原内容', status: 'active', version: 1 } }),
+    listScheduleRevisions: async () => ({ revisions: [], pagination: { hasMore: false, nextCursor: null, limit: 20 } }),
+    listSchedules: async () => ({ schedules: [], pagination: { hasMore: false, nextCursor: null } }),
+    createSchedule: async (projectId, form, options) => { calls.push({ action: 'create', projectId, form, options }); return { scheduleId: 's_new', version: 1, status: 'active' }; },
+    updateSchedule: async (projectId, scheduleId, version, form, reason, options) => { calls.push({ action: 'update', projectId, scheduleId, version, form, reason, options }); return { scheduleId, version: version + 1, status: 'active' }; },
+    reassignSchedule: async (projectId, scheduleId, version, workerUserId, reason, options) => { calls.push({ action: 'reassign', projectId, scheduleId, version, workerUserId, reason, options }); return { scheduleId, version: version + 1, status: 'active' }; },
+    cancelSchedule: async (projectId, scheduleId, version, reason, options) => { calls.push({ action: 'cancel', projectId, scheduleId, version, reason, options }); return { scheduleId, version: version + 1, status: 'cancelled' }; },
+    ...overrides
+  };
+  return { client, calls };
+}
+
+function businessRequire(extra) {
+  return name => {
+    if (name.includes('schedule-session')) return extra.session;
+    if (name.includes('pending-request')) return require('../miniprogram/utils/pending-request');
+    return baseRequire(name, createSeed(TODAY), [], extra);
+  };
+}
+
+test('business project page uses cloud only and never falls back to local demo', async () => {
+  const { client } = businessClient();
+  const session = businessSession();
+  const storeStub = { read: () => { throw new Error('business mode must not read local store'); } };
+  const requireFn = name => {
+    if (name.includes('store')) return storeStub;
+    if (name.includes('schedule-session')) return session;
+    return baseRequire(name, createSeed(TODAY), [], { scheduleClient: client });
+  };
+  const { page } = loadProjectPage({ require: requireFn, scheduleClient: client });
+  page.onLoad({ id: 'p_cloud', mode: 'business' });
+  page.onShow();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(page.data.mode, 'cloud');
+  assert.equal(page.data.project.id, 'p_cloud');
+  assert.equal(page.data.canManage, true);
+  assert.equal(page.data.error, '');
+  assert.equal(page.data.business, true);
+});
+
+test('business project page clears business data when session or membership fails', async () => {
+  const { client } = businessClient();
+  const session = businessSession('u_manager', 'p_other');
+  const { page } = loadProjectPage({ session, require: name => (name.includes('schedule-session') ? session : baseRequire(name, createSeed(TODAY), [], { scheduleClient: client })), scheduleClient: client });
+  page.onLoad({ id: 'p_cloud', mode: 'business' });
+  page.onShow();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(page.data.error, '当前微信账号不是该试点项目的成员。');
+  assert.equal(page.data.project, null);
+  assert.equal(page.data.schedules.length, 0);
+  assert.equal(page.data.canManage, false);
+});
+
+test('home business entry stays closed by default with zero business requests', async () => {
+  const calls = [];
+  const session = { entryState: () => ({ allowed: false, reason: '施工安排试点入口未开启。' }), enter: async () => { calls.push('enter'); }, ensure: async () => { calls.push('ensure'); }, peek: () => null, clear: () => {} };
+  const { page, calls: uiCalls } = loadIndexPage({ session });
+  page.onShow();
+  await page.enterBusiness();
+  assert.equal(calls.length, 0, '默认关闭时不得发起身份或项目请求');
+  assert.equal(uiCalls.filter(c => c.type === 'cloud').length, 0);
+  assert.equal(page.data.business.allowed, false);
+  assert.equal(page.data.businessProjects.length, 0);
+});
+
+test('home business entry lists allowed projects from server identity', async () => {
+  const session = businessSession();
+  const { page } = loadIndexPage({ session });
+  page.onShow();
+  await page.enterBusiness();
+  assert.equal(page.data.businessProjects.length, 1);
+  assert.equal(page.data.businessProjects[0].id, 'p_cloud');
+  assert.equal(page.data.businessError, '');
+});
+
+test('business schedule create persists pending before send and clears it on success', async () => {
+  const { client, calls } = businessClient();
+  const session = businessSession();
+  const storage = new Map();
+  const { page } = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(page.data.canManage, true);
+  page.data.form.content = '试点首次安排';
+  page.data.form.workerId = 'u_worker';
+  page.save();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, 'create');
+  assert.equal(typeof calls[0].options.requestId, 'string');
+  assert.equal(storage.has(PENDING_KEY), false, '成功终结后必须清除本机未决记录');
+  assert.equal(page.data.pendingRequest, null);
+});
+
+test('unknown result survives page destroy and is retried with the original id and payload', async () => {
+  const { client, calls } = businessClient({
+    createSchedule: async (projectId, form, options) => { calls.push({ action: 'create', form, options }); throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT', kind: 'unknown' }); }
+  });
+  const session = businessSession();
+  const storage = new Map();
+  const first = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  first.page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  first.page.data.form.content = '未知结果安排';
+  first.page.data.form.workerId = 'u_worker';
+  first.page.save();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(first.page.data.errorKind, 'blocking');
+  assert.equal(first.page.data.pendingRequest.state, 'unknown');
+  const saved = JSON.parse(storage.get(PENDING_KEY));
+  assert.equal(saved.action, 'create');
+  assert.equal(saved.userId, 'u_manager');
+  assert.equal(saved.envId, TARGET_ENV);
+  assert.equal(saved.projectId, 'p_cloud');
+
+  const retryCalls = [];
+  const retryClient = businessClient({
+    createSchedule: async (projectId, form, options) => { retryCalls.push({ form, options }); return { scheduleId: 's_new', version: 1, status: 'active' }; }
+  }).client;
+  const second = loadSchedulePage({ session, scheduleClient: retryClient, require: businessRequire({ session, scheduleClient: retryClient }), storage });
+  second.page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(second.page.data.pendingRequest.state, 'unknown');
+  assert.equal(second.page.data.pendingRequest.requestId, saved.requestId);
+  assert.equal(second.page.data.form.content, '未知结果安排');
+  second.page.input({ currentTarget: { dataset: { field: 'content' } }, detail: { value: '改了内容' } });
+  assert.equal(second.page.data.form.content, '未知结果安排');
+  second.page.retryPending();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(retryCalls.length, 1);
+  assert.equal(retryCalls[0].options.requestId, saved.requestId, '重试必须复用原编号');
+  assert.equal(retryCalls[0].form.content, '未知结果安排', '重试必须复用原负载');
+  assert.equal(storage.has(PENDING_KEY), false);
+});
+
+test('pending save failure stops the send before any request', async () => {
+  const { client, calls } = businessClient();
+  const session = businessSession();
+  const storage = new Map();
+  const { page } = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage, failStorageWrite: true });
+  page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  page.data.form.content = '无法保存未决';
+  page.data.form.workerId = 'u_worker';
+  page.save();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 0, '保存失败必须零发送');
+  assert.equal(page.data.errorKind, 'blocking');
+  assert.equal(page.data.pendingRequest, null);
+});
+
+test('corrupt pending cache blocks writes and is never cleared automatically', async () => {
+  const { client, calls } = businessClient();
+  const session = businessSession();
+  const storage = new Map([[PENDING_KEY, '{not-json']]);
+  const { page } = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(page.data.errorKind, 'blocking');
+  assert.equal(page.data.error.includes('异常'), true);
+  page.data.form.content = '不应发送';
+  page.save();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 0);
+  assert.equal(storage.get(PENDING_KEY), '{not-json', '畸形缓存不得被静默清除');
+});
+
+test('pending from another account is neither shown nor overwritten', async () => {
+  const snapshot = {
+    schema: 'schedule-pending/1', envId: TARGET_ENV, userId: 'u_someone_else', projectId: 'p_cloud',
+    action: 'create', requestId: 'req-owner', scheduleId: null, expectedVersion: null,
+    payload: { form: { stage: '水电隐蔽工程', trade: '水电', workerUserId: 'u_worker', startDate: '2026-10-01', endDate: '2026-10-03', expectedDate: '2026-10-03', restDays: [], content: '别人的安排' }, reason: '' },
+    createdAt: '2026-10-01T00:00:00.000Z'
+  };
+  const storage = new Map([[PENDING_KEY, JSON.stringify(snapshot)]]);
+  const { client, calls } = businessClient();
+  const session = businessSession('u_current');
+  const { page } = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(page.data.pendingRequest, null, '不同账号的未决记录不得展示');
+  page.data.form.content = '当前账号新提交';
+  page.data.form.workerId = 'u_worker';
+  page.save();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 0, '不得覆盖其他账号的未决记录或发送新请求');
+  assert.equal(JSON.parse(storage.get(PENDING_KEY)).userId, 'u_someone_else');
+});
+
+test('business edit with worker change submits reassign and retries with the same payload', async () => {
+  const { client, calls } = businessClient({
+    reassignSchedule: async (projectId, scheduleId, version, workerUserId, reason, options) => { calls.push({ action: 'reassign', projectId, scheduleId, version, workerUserId, reason, options }); throw Object.assign(new Error('socket reset'), { code: 'ECONNRESET', kind: 'unknown' }); }
+  });
+  const session = businessSession();
+  const storage = new Map();
+  const { page } = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(page.data.isEdit, true);
+  page.data.form.workerId = 'u_new_worker';
+  page.setData({ reason: '原责任人离场' });
+  page.save();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, 'reassign');
+  assert.equal(calls[0].workerUserId, 'u_new_worker');
+  assert.equal(calls[0].reason, '原责任人离场');
+  const saved = JSON.parse(storage.get(PENDING_KEY));
+  assert.equal(saved.action, 'reassign');
+  assert.equal(saved.scheduleId, 's_1');
+  assert.equal(saved.expectedVersion, 1);
+  assert.equal(page.data.pendingRequest.state, 'unknown');
+
+  const retryCalls = [];
+  const retryClient = businessClient({ reassignSchedule: async (projectId, scheduleId, version, workerUserId, reason, options) => { retryCalls.push({ scheduleId, version, workerUserId, reason, options }); return { scheduleId, version: version + 1, status: 'active' }; } }).client;
+  const second = loadSchedulePage({ session, scheduleClient: retryClient, require: businessRequire({ session, scheduleClient: retryClient }), storage });
+  second.page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(second.page.data.pendingRequest.action, 'reassign');
+  second.page.retryPending();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(retryCalls.length, 1);
+  assert.equal(retryCalls[0].workerUserId, 'u_new_worker');
+  assert.equal(retryCalls[0].options.requestId, saved.requestId);
+});
+
+test('business edit changing worker together with other fields is rejected before send', async () => {
+  const { client, calls } = businessClient();
+  const session = businessSession();
+  const { page } = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage: new Map() });
+  page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  page.data.form.workerId = 'u_new_worker';
+  page.data.form.content = '同时改了内容';
+  page.setData({ reason: '混合修改' });
+  page.save();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 0);
+  assert.equal(page.data.error.includes('分开提交'), true);
+});
+
+test('business cancel persists pending, survives re-entry and retries with the original reason', async () => {
+  const { client, calls } = businessClient({
+    cancelSchedule: async (projectId, scheduleId, version, reason, options) => { calls.push({ projectId, scheduleId, version, reason, options }); throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT', kind: 'unknown' }); }
+  });
+  const session = businessSession();
+  const storage = new Map();
+  const first = loadScheduleDetailPage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  first.page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(first.page.data.schedule.id, 's_1');
+  first.page.cancel();
+  await new Promise(r => setTimeout(r, 10));
+  first.page.ctx.calls.find(c => c.type === 'modal').success({ confirm: true, content: '业主暂停' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(first.page.data.pendingCancel.state, 'unknown');
+  const saved = JSON.parse(storage.get(PENDING_KEY));
+  assert.equal(saved.action, 'cancel');
+  assert.equal(saved.payload.reason, '业主暂停');
+  assert.equal(saved.expectedVersion, 1);
+
+  const retryCalls = [];
+  const retryClient = businessClient({ cancelSchedule: async (projectId, scheduleId, version, reason, options) => { retryCalls.push({ scheduleId, version, reason, options }); return { scheduleId, version: version + 1, status: 'cancelled' }; } }).client;
+  const second = loadScheduleDetailPage({ session, scheduleClient: retryClient, require: businessRequire({ session, scheduleClient: retryClient }), storage });
+  second.page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(second.page.data.pendingCancel.state, 'unknown');
+  second.page.retryCancel();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(retryCalls.length, 1);
+  assert.equal(retryCalls[0].options.requestId, saved.requestId);
+  assert.equal(retryCalls[0].reason, '业主暂停');
+  assert.equal(storage.has(PENDING_KEY), false);
+});
+
+test('business detail ignores same-id local demo and clears data when session fails', async () => {
+  const { client } = businessClient();
+  const session = { entryState: () => ({ allowed: true, reason: '', envId: TARGET_ENV }), ensure: async () => { throw Object.assign(new Error('身份不可用'), { kind: 'unknown' }); }, peek: () => null, enter: async () => { throw new Error('x'); }, clear: () => {} };
+  const storeStub = { read: () => { throw new Error('business mode must not read local store'); } };
+  const requireFn = name => {
+    if (name.includes('store')) return storeStub;
+    if (name.includes('schedule-session')) return session;
+    if (name.includes('pending-request')) return require('../miniprogram/utils/pending-request');
+    return baseRequire(name, createSeed(TODAY), [], { scheduleClient: client });
+  };
+  const { page } = loadScheduleDetailPage({ require: requireFn, scheduleClient: client, session });
+  page.onLoad({ projectId: 'demo-a', id: 'electric-plan', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(page.data.schedule, null);
+  assert.equal(page.data.canManage, false);
+  assert.equal(page.data.error, '身份不可用');
+});
+
+test('late business response after re-entry does not overwrite the new page state', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { client } = businessClient({
+    getScheduleContext: async () => { await gate; return { project: { id: 'p_old', name: '旧响应项目' }, trades: [], workers: [], isManager: true }; }
+  });
+  const session = businessSession();
+  const { page } = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage: new Map() });
+  page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 10));
+  page.epoch += 1;
+  page.setData({ project: null, loading: true });
+  release();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(page.data.project, null, '晚到旧响应不得写入新会话');
+});
+
+// ========== R1：未决槽位按具体请求占用、重试与终结 ==========
+
+function foreignSnapshot(overrides = {}) {
+  return {
+    schema: 'schedule-pending/1', envId: 'synthetic-other-env', userId: 'synthetic-other-user', projectId: 'synthetic-other-project',
+    action: 'cancel', requestId: 'synthetic-other-request', scheduleId: 'synthetic-other-schedule', expectedVersion: 1,
+    payload: { reason: '合成他人未决' }, createdAt: '2026-11-02T00:00:00.000Z', ...overrides
+  };
+}
+
+test('pending create in flight blocks cancel of another schedule with zero send and unchanged bytes', async () => {
+  const session = businessSession();
+  const storage = new Map();
+  let releaseCreate;
+  const createCalls = [];
+  const createClient = businessClient({
+    createSchedule: (projectId, form, options) => { createCalls.push({ form, options }); return new Promise(resolve => { releaseCreate = () => resolve({ scheduleId: 's_new', version: 1, status: 'active' }); }); }
+  }).client;
+  const first = loadSchedulePage({ session, scheduleClient: createClient, require: businessRequire({ session, scheduleClient: createClient }), storage });
+  first.page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  first.page.data.form.content = '进行中的创建';
+  first.page.data.form.workerId = 'u_worker';
+  first.page.save();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(createCalls.length, 1);
+  const before = storage.get(PENDING_KEY);
+  assert.equal(JSON.parse(before).action, 'create');
+
+  const cancelCalls = [];
+  const cancelClient = businessClient({ cancelSchedule: async (...args) => { cancelCalls.push(args); return { scheduleId: 's_1', version: 2, status: 'cancelled' }; } }).client;
+  const detail = loadScheduleDetailPage({ session, scheduleClient: cancelClient, require: businessRequire({ session, scheduleClient: cancelClient }), storage });
+  detail.page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  detail.page.cancel();
+  await new Promise(r => setTimeout(r, 10));
+  detail.page.ctx.calls.find(c => c.type === 'modal').success({ confirm: true, content: '交叉取消' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(cancelCalls.length, 0, '已有进行中/未知请求时不得发送取消');
+  assert.equal(storage.get(PENDING_KEY), before, '占用记录字节不得变化');
+  assert.equal(detail.page.data.errorKind, 'blocking');
+
+  releaseCreate();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(storage.has(PENDING_KEY), false, '创建成功后只终结自己的记录');
+});
+
+test('pending cancel of the same account blocks a new create without overwriting it', async () => {
+  const session = businessSession();
+  const cancelPending = {
+    schema: 'schedule-pending/1', envId: TARGET_ENV, userId: 'u_manager', projectId: 'p_cloud',
+    action: 'cancel', requestId: 'req-pending-cancel', scheduleId: 's_1', expectedVersion: 1,
+    payload: { reason: '待核对取消' }, createdAt: '2026-11-02T00:00:00.000Z'
+  };
+  const storage = new Map([[PENDING_KEY, JSON.stringify(cancelPending)]]);
+  const calls = [];
+  const { client } = businessClient({ createSchedule: async (...args) => { calls.push(args); return { scheduleId: 's_new', version: 1, status: 'active' }; } });
+  const { page } = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(page.data.pendingRequest, null, '取消类未决不得当作本页创建恢复');
+  page.data.form.content = '不应发送的新建';
+  page.data.form.workerId = 'u_worker';
+  page.save();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 0, '已有其他请求未决时新动作零发送');
+  assert.equal(JSON.parse(storage.get(PENDING_KEY)).requestId, 'req-pending-cancel');
+  assert.equal(page.data.errorKind, 'blocking');
+});
+
+test('cancel does not send or overwrite a pending record owned by another account/environment/project', async () => {
+  const session = businessSession();
+  const storage = new Map([[PENDING_KEY, JSON.stringify(foreignSnapshot())]]);
+  const calls = [];
+  const { client } = businessClient({ cancelSchedule: async (...args) => { calls.push(args); return { scheduleId: 's_1', version: 2, status: 'cancelled' }; } });
+  const detail = loadScheduleDetailPage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  detail.page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  detail.page.cancel();
+  await new Promise(r => setTimeout(r, 10));
+  detail.page.ctx.calls.find(c => c.type === 'modal').success({ confirm: true, content: '不应发送' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 0);
+  assert.equal(JSON.parse(storage.get(PENDING_KEY)).requestId, 'synthetic-other-request');
+  assert.equal(detail.page.data.errorKind, 'blocking');
+});
+
+test('cancel does not send or clear a malformed pending record', async () => {
+  const session = businessSession();
+  const storage = new Map([[PENDING_KEY, '{broken-record']]);
+  const calls = [];
+  const { client } = businessClient({ cancelSchedule: async (...args) => { calls.push(args); return { scheduleId: 's_1', version: 2, status: 'cancelled' }; } });
+  const detail = loadScheduleDetailPage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  detail.page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(detail.page.data.errorKind, 'blocking');
+  detail.page.cancel();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls.length, 0);
+  assert.equal(storage.get(PENDING_KEY), '{broken-record');
+  assert.equal(detail.page.data.errorKind, 'blocking');
+});
+
+test('late success of a left page neither clears another request nor navigates back', async () => {
+  const session = businessSession();
+  const storage = new Map();
+  let release;
+  const calls = [];
+  const client = businessClient({
+    createSchedule: (projectId, form, options) => { calls.push({ form, options }); return new Promise(resolve => { release = () => resolve({ scheduleId: 's_new', version: 1, status: 'active' }); }); }
+  }).client;
+  const { page } = loadSchedulePage({ session, scheduleClient: client, require: businessRequire({ session, scheduleClient: client }), storage });
+  page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  page.data.form.content = '迟到成功';
+  page.data.form.workerId = 'u_worker';
+  page.save();
+  await new Promise(r => setTimeout(r, 10));
+  // 用户离开页面
+  if (page.onUnload) page.onUnload();
+  // 槽位被另一笔请求替换（模拟另一会话/旧版本写入）
+  const other = foreignSnapshot({ envId: TARGET_ENV, userId: 'u_manager', projectId: 'p_cloud', requestId: 'req-other' });
+  storage.set(PENDING_KEY, JSON.stringify(other));
+  release();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(JSON.parse(storage.get(PENDING_KEY)).requestId, 'req-other', '迟到成功不得清除其他请求');
+  assert.equal(page.ctx.calls.some(c => c.type === 'navigateBack'), false, '离开页面后不得导航');
+});
+
+test('retry refuses a swapped requestId with the same action and schedule', async () => {
+  const session = businessSession();
+  const storage = new Map();
+  const calls = [];
+  const failClient = businessClient({ cancelSchedule: async (...args) => { calls.push(args); throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT', kind: 'unknown' }); } }).client;
+  const first = loadScheduleDetailPage({ session, scheduleClient: failClient, require: businessRequire({ session, scheduleClient: failClient }), storage });
+  first.page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  first.page.cancel();
+  await new Promise(r => setTimeout(r, 10));
+  first.page.ctx.calls.find(c => c.type === 'modal').success({ confirm: true, content: '原取消' });
+  await new Promise(r => setTimeout(r, 20));
+  const stored = JSON.parse(storage.get(PENDING_KEY));
+  assert.equal(first.page.data.pendingCancel.state, 'unknown');
+
+  const retryCalls = [];
+  const okClient = businessClient({ cancelSchedule: async (...args) => { retryCalls.push(args); return { scheduleId: 's_1', version: 2, status: 'cancelled' }; } }).client;
+  const second = loadScheduleDetailPage({ session, scheduleClient: okClient, require: businessRequire({ session, scheduleClient: okClient }), storage });
+  second.page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(second.page.data.pendingCancel.requestId, stored.requestId);
+  // 页面已展示原编号后，本机记录被替换为同动作/同安排但不同 requestId
+  storage.set(PENDING_KEY, JSON.stringify({ ...stored, requestId: 'req-swapped' }));
+  second.page.retryCancel();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(retryCalls.length, 0, '不同 requestId 不得作为同一笔请求重试');
+  assert.equal(second.page.data.errorKind, 'blocking');
+});
+
+// ========== R3：日期差异确认进入快照并随重试保持 ==========
+
+test('date confirmation is stored in the pending snapshot and restored with the request', async () => {
+  const session = businessSession();
+  const storage = new Map();
+  const calls = [];
+  const failClient = businessClient({ createSchedule: async (projectId, form, options) => { calls.push({ form, options }); throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT', kind: 'unknown' }); } }).client;
+  const first = loadSchedulePage({ session, scheduleClient: failClient, require: businessRequire({ session, scheduleClient: failClient }), storage });
+  first.page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  first.page.data.form.content = '日期差异确认';
+  first.page.data.form.workerId = 'u_worker';
+  first.page.data.form.expected = '2026-11-05';
+  first.page.setData({ expectedDateMismatch: true, expectedConfirmed: true });
+  first.page.save();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls[0].options.expectedConfirmed, true, '确认事实必须随请求发送');
+  const saved = JSON.parse(storage.get(PENDING_KEY));
+  assert.equal(saved.payload.expectedConfirmed, true, '确认事实必须进入快照');
+
+  const retryCalls = [];
+  const okClient = businessClient({ createSchedule: async (projectId, form, options) => { retryCalls.push({ form, options }); return { scheduleId: 's_new', version: 1, status: 'active' }; } }).client;
+  const second = loadSchedulePage({ session, scheduleClient: okClient, require: businessRequire({ session, scheduleClient: okClient }), storage });
+  second.page.onLoad({ projectId: 'p_cloud', mode: 'business' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(second.page.data.expectedConfirmed, true, '恢复后必须保持已确认');
+  second.page.retryPending();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(retryCalls[0].options.expectedConfirmed, true, '同号重试必须消费同一确认值');
+  assert.equal(retryCalls[0].options.requestId, saved.requestId);
+});
+
+// ===== 普通预览窄入口：默认关闭配置下不得出现在既有详情页 =====
+
+test('测试配置默认关闭时详情页不显示师傅取消验证入口且不产生请求', async () => {
+  const session = businessSession('u_worker', 'p_cloud');
+  const { client, calls } = businessClient();
+  const { page } = loadScheduleDetailPage({
+    session, scheduleClient: client,
+    require: businessRequire({ session, scheduleClient: client })
+  });
+  page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(page.data.mvpCancelCheckVisible, false);
+  assert.equal(page.data.mvpCancelCheckResult, '');
+  const before = calls.length;
+  await page.verifyCancelDenied();
+  assert.equal(calls.length, before, '默认关闭时零发送');
+  assert.equal(page.data.mvpCancelCheckResult, '');
+});
+
+// ===== 现场记录模块联动：历史责任人只做显示收敛，不改原始字段 =====
+
+test('完整内部编号不出现在安排详情与历史视图，已有安全显示名优先', async () => {
+  // 运行时拼接合成占位编号：源码中不出现完整内部编号字面量。
+  const fullId = 'u_' + '0'.repeat(34) + 'fb09ece';
+  const session = businessSession('u_worker', 'p_cloud');
+  const { client } = businessClient({
+    getScheduleContext: async () => ({ project: { id: 'p_cloud', name: '虚构试点项目' },
+      trades: ['水电'], workers: [{ userId: fullId, label: '师傅甲', trades: ['水电'] }], isManager: false }),
+    getSchedule: async () => ({ schedule: { id: 's_1', trade: '水电', stage: '水电隐蔽工程',
+      workerUserId: fullId, startDate: TODAY, endDate: TODAY, expectedDate: TODAY,
+      restDays: [], content: '原内容', status: 'active', version: 1 } }),
+    listScheduleRevisions: async () => ({ revisions: [{
+      beforeVersion: 0, afterVersion: 1, changeType: 'create', actorLabel: fullId,
+      actorUserId: fullId, createdAt: new Date().toISOString(),
+      snapshot: { workerUserId: fullId, trade: '水电', stage: '水电隐蔽工程',
+        startDate: TODAY, endDate: TODAY, expectedDate: TODAY, restDays: [],
+        content: '原内容', status: 'active', version: 1 }
+    }], pagination: { hasMore: false, nextCursor: null } })
+  });
+  const { page } = loadScheduleDetailPage({ session, scheduleClient: client,
+    require: businessRequire({ session, scheduleClient: client }) });
+  page.onLoad({ projectId: 'p_cloud', id: 's_1', mode: 'business' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(page.data.schedule.workerName, '师傅甲', '既有安全显示名优先保留');
+  assert.equal(page.data.revisions.length, 1);
+  assert.equal(page.data.revisions[0].actorLabel, `成员 ${fullId.slice(-6)}`);
+  assert.equal(page.data.revisions[0].snapshot.workerName, `成员 ${fullId.slice(-6)}`);
+  assert.ok(!JSON.stringify(page.data.schedule).includes(fullId));
+  assert.ok(!JSON.stringify(page.data.revisions).includes(fullId));
+  assert.equal(page.data.canManage, false, '显示映射不改变权限判断');
+});
+
+// 问题模块入口接入首页/项目页后的增量回归：默认关闭、零云请求，既有施工安排与
+// 现场记录入口行为不变。baseRequire 对 issue-client 返回空对象，页面须健壮降级。
+test('新增问题入口默认关闭且不影响既有首页/项目页行为（零云请求）', () => {
+  const index = loadIndexPage();
+  index.page.onShow();
+  assert.equal(index.page.data.issueEntry.allowed, false);
+  assert.equal(index.page.data.issueProjects.length, 0, '未配置允许项目');
+  assert.deepEqual(Array.from(index.page.data.projects, row => row.id), ['demo-a', 'demo-completion'], '按当前账号可见的本机示例核对');
+  assert.equal(index.page.data.business.allowed, false, '既有施工安排试点门槛不变');
+  assert.equal(index.page.data.siteRecord.allowed, false, '既有现场记录试点门槛不变');
+  assert.equal(index.calls.length, 0, '首页刷新不发起任何云请求');
+  index.page.openIssueProject({ currentTarget: { dataset: { id: 'p_any' } } });
+  assert.equal(index.calls.length, 0, '入口关闭时点击不跳转、不请求');
+
+  const project = loadProjectPage();
+  project.page.onLoad({ id: 'demo-a' });
+  project.page.onShow();
+  assert.equal(project.page.data.issueEntryAllowed, false);
+  assert.ok(project.page.data.issueEntryReason);
+  assert.equal(project.page.data.mode, 'local', '既有本地模式分流不变');
+  assert.equal(project.page.data.project.name, '示例甲 · 晴川居');
+  project.page.openIssues();
+  assert.equal(project.calls.length, 0, '项目页入口关闭时零跳转零请求');
 });

@@ -1,0 +1,9 @@
+<view class="page">
+  <button wx:if="{{!version}}" disabled="{{busy || error}}" bindtap="list">查看 C 项目待我跟进</button>
+  <view wx:for="{{tasks}}" wx:key="id" class="card">
+    <view>{{item.title}} · {{item.location}}</view>
+    <view>{{item.kind === 'assign' ? '待首次派工' : '待检查'}}</view>
+    <button wx:if="{{item.id === target && version === 3}}" disabled="{{opened || busy || error}}" data-id="{{item.id}}" bindtap="open">打开书房问题</button>
+  </view>
+  <view wx:if="{{error}}">{{error}}</view>
+</view>

@@ -16,20 +16,20 @@ const H0 = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b0568
 function rotr(word, bits) { return ((word >>> bits) | (word << (32 - bits))) >>> 0; }
 
 function sha256Hex(input) {
-  if (typeof input !== 'string') throw new TypeError('sha256Hex expects a string');
-  const bytes = [];
-  for (let i = 0; i < input.length; i++) bytes.push(input.charCodeAt(i) & 0xff);
-  const bitLen = bytes.length * 8;
-  bytes.push(0x80);
-  while ((bytes.length % 64) !== 56) bytes.push(0);
-  const high = Math.floor(bitLen / 0x100000000);
-  const low = bitLen >>> 0;
-  for (let i = 3; i >= 0; i--) bytes.push((high >>> (i * 8)) & 0xff);
-  for (let i = 3; i >= 0; i--) bytes.push((low >>> (i * 8)) & 0xff);
+  if (typeof input !== 'string' && !(input instanceof Uint8Array)) throw new TypeError('expected string or bytes');
+  const bytes = new Uint8Array(Math.ceil((input.length + 9) / 64) * 64);
+  if (typeof input === 'string') {
+    for (let i = 0; i < input.length; i++) bytes[i] = input.charCodeAt(i) & 0xff;
+  } else bytes.set(input);
+  bytes[input.length] = 0x80;
+  const bitLen = input.length * 8;
+  const view = new DataView(bytes.buffer);
+  view.setUint32(bytes.length - 8, Math.floor(bitLen / 0x100000000));
+  view.setUint32(bytes.length - 4, bitLen >>> 0);
 
   const H = H0.slice();
+  const w = new Array(64);
   for (let offset = 0; offset < bytes.length; offset += 64) {
-    const w = new Array(64);
     for (let i = 0; i < 16; i++) {
       w[i] = ((bytes[offset + i * 4] << 24) | (bytes[offset + i * 4 + 1] << 16) |
         (bytes[offset + i * 4 + 2] << 8) | bytes[offset + i * 4 + 3]) >>> 0;

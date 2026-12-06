@@ -1,0 +1,214 @@
+<view class="page">
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <block wx:if="{{project && issue}}">
+    <view class="notice">问题详情 · {{account.name}}<view>历史按版本保留，不覆盖、不改写；需整改事项保持未结束。</view></view>
+    <view class="title">{{issue.title}}</view>
+    <view class="row gap"><view class="badge {{issue.status === 'closed' ? 'success' : 'warning'}}">{{issue.statusText}}</view><view class="small muted">版本 {{issue.version}} · 提出人 {{issue.reporterLabel}}（{{issue.reporterRole}}）</view></view>
+    <view wx:if="{{!writable.allowed && writable.reason && project.status !== 'completed' && issue.status !== 'closed' && !trialOnly && !originalReportTrial && !sameIssuePhotos}}" class="notice warning gap">{{writable.reason}}</view>
+    <view class="card section">
+      <view class="label">问题位置</view><view class="readonly prewrap">{{issue.location}}</view>
+      <view wx:if="{{stageChoices.length}}" class="label">关联阶段：{{issue.stage || '未核对'}}</view>
+      <block wx:if="{{stageChoices.length && actions.review && writable.allowed && !issue.stage && issue.status !== 'closed' && !draftLocked && !draftBlocked}}">
+        <picker range="{{stageChoices}}" disabled="{{stageSaving || saving || detailRefreshing}}" bindchange="pickClassification"><view class="field">{{classification || '选择阶段或无关联阶段'}}</view></picker>
+        <button class="secondary" disabled="{{!classification || stageSaving || saving || detailRefreshing || detailStale}}" bindtap="saveClassification">保存问题阶段</button>
+      </block>
+      <view class="label">问题描述</view><view class="readonly prewrap">{{issue.description}}</view>
+      <view wx:if="{{issue.explanation}}" class="label">管家无需整改说明（版本 {{issue.explanation.version}}）</view>
+      <block wx:if="{{issue.explanation}}"><view class="readonly prewrap">{{issue.explanation.note}}</view><view class="label">文字依据</view><view class="readonly prewrap">{{issue.explanation.basis}}</view></block>
+      <view wx:if="{{issue.needFix}}" class="notice warning gap">需整改：管家可在本页派工整改；责任师傅可在本页提交当前轮整改；当前主业主可查看本轮照片并通过或退回。</view>
+      <view wx:if="{{issue.status === 'closed'}}" class="small muted gap">该反馈已结束，本模块不再改写。</view>
+      <view class="small muted">登记时间：{{issue.createdAtText}} · 更新时间：{{issue.updatedAtText}}</view>
+    </view>
+
+    <view wx:if="{{issue.originalMedia.length && (!originalReportTrial || canViewOriginalTrialPhoto) && (!sameIssuePhotos || canDecideRect)}}" class="card section">
+      <view class="label">问题登记原始影像</view>
+      <block wx:for="{{issue.originalMedia}}" wx:key="id">
+        <view class="small muted">{{item.source === 'album' ? '相册' : (item.source === 'file' ? '文件' : (item.mediaType === 'video' ? '现场录制' : '现场拍摄'))}} · {{item.watermarkText}}{{item.mediaType === 'video' && item.durationSeconds ? ' · ' + item.durationSeconds + ' 秒' : ''}}</view>
+        <view class="actions">
+          <button wx:if="{{item.mediaType === 'image' || item.mediaType === 'video'}}" class="secondary"
+            disabled="{{rectMediaLoading || (originalReportTrial && originalReportViewed) || (sameIssuePhotos && trialOriginalClicked)}}" data-id="{{item.id}}" bindtap="openOriginalMedia">查看原始{{item.mediaType === 'video' ? '视频' : '照片'}} {{index + 1}}</button>
+        </view>
+        <video wx:if="{{videoPreview && videoPreview.origin === 'original' && videoPreview.mediaId === item.id}}"
+          class="video" src="{{videoPreview.url}}" controls></video>
+      </block>
+      <view wx:if="{{!rectifications.length && !canDecideRect && rectMediaProgress}}" class="small muted gap">{{rectMediaProgress}}</view>
+      <view wx:if="{{!rectifications.length && !canDecideRect && rectMediaError}}" class="error gap">{{rectMediaError}}</view>
+    </view>
+
+    <view wx:if="{{rectifications.length}}" class="card section">
+      <view class="label">整改派工与验收（按轮次保留）</view>
+      <button wx:if="{{rectificationBeforeRound}}" class="secondary gap"
+        disabled="{{rectificationLoading || detailRefreshing || detailStale}}"
+        bindtap="loadOlderRectifications">{{rectificationLoading ? '正在加载…' : (rectificationError ? '重试加载更早的整改轮次' : '加载更早的整改轮次')}}</button>
+      <view wx:if="{{rectificationError}}" class="error gap">{{rectificationError}}</view>
+      <view wx:for="{{rectifications}}" wx:key="id" class="gap">
+        <view class="row"><view class="subtitle">第 {{item.round}} 轮{{item.isCurrent ? ' · 本轮' : ''}}</view><view class="small muted">{{item.statusText}}</view></view>
+        <view class="readonly prewrap">责任师傅：{{item.workerLabel}}</view>
+        <view class="readonly prewrap">整改要求：{{item.requirements}}</view>
+        <view class="small muted">约定完成日期：{{item.dueAt}} · 派工时间：{{item.assignedAtText}}</view>
+        <view wx:if="{{item.submission}}" class="gap">
+          <view class="label">第 {{item.round}} 轮整改结果</view>
+          <view class="readonly prewrap">{{item.submission.note}}</view>
+          <view class="small muted">影像 {{item.submission.media.length}} 个 · 提交时间：{{item.submittedAtText}}</view>
+          <block wx:if="{{item.submission.media.length}}">
+            <block wx:for="{{item.submission.media}}" wx:key="id" wx:for-item="photo" wx:for-index="photoIndex">
+              <view class="small muted">影像 {{photoIndex + 1}}：{{photo.mediaType === 'video' ? (photo.source === 'album' ? '相册视频' : (photo.source === 'file' ? '文件视频' : '现场录制')) : (photo.source === 'album' ? '相册' : (photo.source === 'file' ? '文件' : '现场拍摄'))}} · {{photo.watermarkText}}{{photo.mediaType === 'video' ? (photo.durationSeconds ? ' · ' + photo.durationSeconds + ' 秒' : ' · 时长未记录') : ''}}</view>
+              <view wx:if="{{!sameIssuePhotos}}" class="actions"><button wx:if="{{photo.mediaType === 'image' || photo.mediaType === 'video'}}" class="secondary" disabled="{{rectMediaLoading}}" data-round="{{item.round}}" data-id="{{photo.id}}" bindtap="openRoundMedia">查看第 {{item.round}} 轮{{photo.mediaType === 'video' ? '视频' : '照片'}} {{photoIndex + 1}}</button></view>
+              <video wx:if="{{videoPreview && videoPreview.origin === 'history' && videoPreview.round === item.round && videoPreview.mediaId === photo.id}}" class="video" src="{{videoPreview.url}}" controls></video>
+            </block>
+          </block>
+        </view>
+        <view wx:if="{{item.decision}}" class="small muted gap">主业主决定：{{item.decision.decision === 'accept' ? '验收通过' : '退回'}}{{item.decision.reason ? '（' + item.decision.reason + '）' : ''}}</view>
+      </view>
+      <view wx:if="{{!canDecideRect && rectMediaProgress}}" class="small muted gap">{{rectMediaProgress}}</view>
+      <view wx:if="{{!canDecideRect && rectMediaError}}" class="error gap">{{rectMediaError}}</view>
+    </view>
+
+    <view wx:if="{{draftBlocked}}" class="card section">
+      <view class="label">本机提交记录异常</view><view class="readonly prewrap">{{draftNotice}}</view>
+    </view>
+    <view wx:if="{{draftLocked}}" class="card section">
+      <view class="label">未决提交核对（原编号与原负载已锁定）</view>
+      <view class="readonly prewrap">提交编号：{{requestId}}</view>
+      <view class="readonly prewrap gap">原动作：{{pendingAction}}</view>
+      <view wx:if="{{draftNotice}}" class="small muted gap">{{draftNotice}}</view>
+      <view wx:if="{{serverConfirmed}}" class="notice gap">服务端已确认该笔提交成功，仅本机归档记录待更新；请用原编号核对，不要重复提交。</view>
+      <view class="small muted gap">不自动重试、不换号、不清除；查无结果不能证明上次提交没有生效。</view>
+      <view class="actions"><button class="secondary" disabled="{{checking || saving}}" bindtap="checkResult">用原编号核对结果</button><button wx:if="{{canResend}}" class="secondary" disabled="{{checking || saving}}" bindtap="resendPending">主动同号提交原负载</button></view>
+      <view wx:if="{{mediaResumable}}" class="actions"><button class="secondary" disabled="{{rectSaving}}" bindtap="continuePending">继续本笔媒体提交（先核对原上传尝试）</button></view>
+      <view wx:if="{{mediaNotice}}" class="small muted gap">{{mediaNotice}}</view>
+    </view>
+    <view wx:if="{{!draftBlocked && !draftLocked && !completed && draftNotice}}" class="notice gap">{{draftNotice}}</view>
+
+    <block wx:if="{{!draftLocked && !draftBlocked}}">
+      <view wx:if="{{completed && detailStale}}" class="notice warning gap">本笔已保存，详情暂未刷新。
+        <button wx:if="{{!trialOnly}}" class="secondary" disabled="{{detailRefreshing || saving || checking}}" bindtap="retryDetailRefresh">重新刷新</button>
+      </view>
+      <view wx:if="{{detailStale && !trialOnly && !completed && writable.allowed && (canAssign || (actions.review && issue.status === 'checking') || (actions.confirm && issue.status === 'awaiting_owner'))}}" class="notice warning gap">
+        详情刷新失败。请重新刷新，核对最新内容后再提交。
+        <button class="secondary" disabled="{{saving || checking || detailRefreshing}}" bindtap="retryDetailRefresh">重新刷新</button>
+      </view>
+      <view wx:if="{{canAssign && completed && !trialOnly}}" class="card section">
+        <view class="subtitle">{{assignTitle}}</view>
+        <view class="small muted gap">{{draftNotice}}</view>
+        <button class="primary" disabled="{{detailRefreshing}}" bindtap="startNew">开启新的一笔（新编号）并填写派工</button>
+      </view>
+      <view wx:elif="{{canAssign}}" class="card section">
+        <view class="subtitle">{{assignTitle}}</view>
+        <view class="small muted gap">{{assignHint}}</view>
+        <view wx:if="{{assignNotice}}" class="notice warning gap">{{assignNotice}}</view>
+        <view class="label">整改要求</view>
+        <textarea class="field" maxlength="1000" value="{{assignForm.requirements}}" placeholder="填写整改要求（不超过 1000 字）" bindinput="inputAssignRequirements"></textarea>
+        <view class="label">约定完成日期</view>
+        <picker mode="date" value="{{assignForm.dueAt}}" disabled="{{saving}}" bindchange="pickAssignDue"><view class="field gap">{{assignForm.dueAt || '请选择约定完成日期'}} ▾</view></picker>
+        <view class="label">责任师傅</view>
+        <picker wx:if="{{workers.length}}" range="{{workers}}" range-key="label" value="{{workerIndex}}" disabled="{{saving}}" bindchange="pickWorker"><view class="field gap">{{workerIndex >= 0 ? workers[workerIndex].label : '请选择本项目在册师傅'}} ▾</view></picker>
+        <view wx:if="{{workerError}}" class="small muted gap">{{workerError}}</view>
+        <button wx:if="{{workerError && !trialOnly}}" class="secondary" disabled="{{saving || checking || detailRefreshing}}" bindtap="retryWorkers">重新读取师傅名单</button>
+        <view wx:if="{{workers.length}}" class="small muted gap">候选只列本项目在册师傅；按服务端成员编号提交，不由本页拼接身份。</view>
+        <view class="actions"><button class="primary" disabled="{{saving || !workers.length || detailRefreshing || detailStale}}" bindtap="submitAssign">保存派工</button></view>
+      </view>
+      <view wx:if="{{!completed && actions.review && issue.status === 'checking' && (!trialOnly || !issue.reviewOutcome) && writable.allowed}}" class="card section">
+        <view class="subtitle">{{issue.reviewOutcome === 'rejected' ? '管家复查' : (canAssign ? '重新检查已保存的结论' : '管家检查')}}</view>
+        <block wx:if="{{issue.reviewOutcome === 'rejected'}}">
+          <view wx:if="{{currentObjection}}" class="readonly prewrap gap">主业主本次异议：{{currentObjection}}</view>
+          <button wx:elif="{{pagination.hasMore}}" class="secondary" disabled="{{loadMoreBusy || detailRefreshing}}" bindtap="loadMoreHistory">加载后续历史，查看本次异议</button>
+          <view wx:else class="small muted gap">当前版本的处理记录未提供异议原文。</view>
+        </block>
+        <view wx:if="{{!reviewForm.outcome}}" class="small muted gap">问题已更新，请针对当前版本重新选择结论并填写说明和依据。</view>
+        <view class="chips gap"><button wx:if="{{!trialOnly}}" class="chip {{reviewForm.outcome === 'no_fix' ? 'selected' : ''}}" data-value="no_fix" bindtap="setReviewOutcome">无需整改</button><button class="chip {{reviewForm.outcome === 'need_fix' ? 'selected' : ''}}" data-value="need_fix" bindtap="setReviewOutcome">需整改</button></view>
+        <view class="small muted gap">需整改只保存检查结论与说明，问题保持未结束；保存后可在本页派工整改。</view>
+        <view class="label">检查说明</view>
+        <textarea class="field" maxlength="1000" value="{{reviewForm.note}}" placeholder="填写检查结论与说明" bindinput="inputReviewNote"></textarea>
+        <view class="label">文字依据</view>
+        <textarea class="field" maxlength="1000" value="{{reviewForm.basis}}" placeholder="填写检查依据" bindinput="inputReviewBasis"></textarea>
+        <view class="actions"><button class="primary" disabled="{{saving || detailRefreshing || detailStale}}" bindtap="submitReview">提交检查结论</button></view>
+      </view>
+      <view wx:if="{{canSubmitRect}}" class="card section">
+        <view class="subtitle">提交本轮整改（责任师傅）</view>
+        <view wx:if="{{trialOnly}}" class="small muted gap">本次整改请现场拍摄一张编号纸照片。</view>
+        <view wx:else class="small muted gap">提交后本轮进入待主业主验收；可逐张添加 1～9 张照片（现场拍摄、相册或文件），或改为一段视频（现场录制、相册或文件，最长 60 秒）。照片逐张压缩并写入来源时间水印，视频只显示时间与时长、不烧画面水印；第 10 张会被拦截。添加照片会替换已选视频。</view>
+        <view class="label">整改说明</view>
+        <textarea class="field" maxlength="500" value="{{rectForm.note}}" placeholder="填写整改完成情况（不超过 500 字）" disabled="{{rectSaving || draftLocked || draftBlocked}}" bindinput="inputRectNote"></textarea>
+        <view class="actions">
+          <button wx:if="{{!trialOnly || !rectPhotos.length}}" class="secondary" disabled="{{rectSaving || rectPicking || detailRefreshing || detailStale}}" bindtap="addRectPhoto">拍摄照片并添加</button>
+          <button wx:if="{{!trialOnly}}" class="secondary" disabled="{{rectSaving || rectPicking || detailRefreshing || detailStale}}" bindtap="addRectPhotoFromAlbum">从相册添加照片</button>
+          <button wx:if="{{!trialOnly}}" class="secondary" disabled="{{rectSaving || rectPicking || detailRefreshing || detailStale}}" bindtap="addRectPhotoFromFile">从文件添加照片</button>
+          <button wx:if="{{!trialOnly}}" class="secondary" disabled="{{rectSaving || rectPicking || detailRefreshing || detailStale}}" bindtap="chooseRectVideo">{{rectPhoto && rectPhoto.mediaType === 'video' && rectPhoto.source === 'camera' ? '重新录制视频（替换已选）' : '录制现场视频（最长 60 秒）'}}</button>
+          <button wx:if="{{!trialOnly}}" class="secondary" disabled="{{rectSaving || rectPicking || detailRefreshing || detailStale}}" bindtap="chooseRectVideoFromAlbum">从相册选一段视频</button>
+          <button wx:if="{{!trialOnly}}" class="secondary" disabled="{{rectSaving || rectPicking || detailRefreshing || detailStale}}" bindtap="chooseRectVideoFromFile">从文件选一段视频</button>
+        </view>
+        <view wx:if="{{rectPhotos.length === 1 && rectPhoto && rectPhoto.mediaType !== 'video'}}" class="small muted gap">已选 1 张{{rectPhoto.sourceLabel}}（{{rectPhoto.summary}}），失败重试不重复上传已确认影像。<view class="actions"><button class="secondary" data-index="0" data-source="{{rectPhoto.source}}" bindtap="replaceRectPhoto">替换这张</button><button class="secondary" data-index="0" bindtap="removeRectPhoto">移除这张</button></view></view>
+        <view wx:if="{{rectPhoto && rectPhoto.mediaType === 'video'}}" class="small muted gap">已选 1 段{{rectPhoto.sourceLabel}}（{{rectPhoto.summary}}）；{{rectPhoto.timeText ? rectPhoto.timeLabel + '时间 ' + rectPhoto.timeText : '上传时间在首次提交时记录'}}。视频不烧画面水印，提交后只显示时间与时长。</view>
+        <view wx:if="{{rectPhotos.length > 1}}" class="gap">
+          <view class="small muted">已选 {{rectPhotos.length}}/9 张照片：逐张确认，全部确认后只提交一次；可替换或移除任意一张。</view>
+          <view wx:for="{{rectPhotos}}" wx:key="clientKey" class="gap">
+            <view class="small">第 {{index + 1}} 张 · {{item.sourceLabel}}（{{item.summary}}）{{item.uploadAt ? '；上传时间 ' + item.uploadAt : ''}}</view>
+            <view class="actions">
+              <button class="secondary" data-index="{{index}}" data-source="{{item.source}}" bindtap="replaceRectPhoto">替换这张</button>
+              <button class="secondary" data-index="{{index}}" bindtap="removeRectPhoto">移除这张</button>
+            </view>
+          </view>
+        </view>
+        <view wx:if="{{rectPhotos.length === 1 && !rectPhoto}}" class="small muted gap">已选 1 张照片。</view>
+        <view wx:if="{{rectPhotos.length >= 9}}" class="small muted gap">已达到每轮 9 张上限；请移除一张后再添加。</view>
+        <view wx:if="{{rectPicking}}" class="small muted gap">正在打开选择器并处理所选影像；完成前不会提交当前素材。</view>
+        <view wx:if="{{detailRefreshing}}" class="small muted gap">正在刷新详情，核实完成前不会提交当前素材。</view>
+        <view wx:if="{{detailStale}}" class="notice warning gap">详情刷新失败：已选照片与说明保留，提交已暂停；请点「重新刷新」，待读回当前轮次与资格后再提交。<view class="actions"><button class="secondary" disabled="{{detailRefreshing || rectSaving || saving || checking}}" bindtap="retryDetailRefresh">重新刷新</button></view></view>
+        <view wx:if="{{rectProgress}}" class="small muted gap">{{rectProgress}}</view>
+        <view wx:if="{{rectError}}" class="error gap">{{rectError}}</view>
+        <view class="actions"><button class="primary" disabled="{{rectSaving || rectPicking || detailRefreshing || detailStale}}" bindtap="submitRect">提交本轮整改</button></view>
+      </view>
+      <view wx:if="{{actions.confirm && issue.status === 'awaiting_owner' && issue.explanation && issue.explanation.version === issue.version && writable.allowed}}" class="card section">
+        <view class="subtitle">当前主业主确认</view>
+        <view wx:if="{{!confirmForm.decision}}" class="small muted gap">问题已更新，请读完当前版本的说明后重新选择意见。</view>
+        <view class="chips gap"><button class="chip {{confirmForm.decision === 'accept' ? 'selected' : ''}}" data-value="accept" bindtap="setConfirmDecision">认可说明</button><button class="chip {{confirmForm.decision === 'reject' ? 'selected' : ''}}" data-value="reject" bindtap="setConfirmDecision">仍有异议</button></view>
+        <view wx:if="{{confirmForm.decision === 'reject'}}" class="label">异议原因</view>
+        <textarea wx:if="{{confirmForm.decision === 'reject'}}" class="field" maxlength="500" value="{{confirmForm.reason}}" placeholder="填写仍有异议的原因" bindinput="inputConfirmReason"></textarea>
+        <view class="actions"><button class="primary" disabled="{{saving || detailRefreshing || detailStale}}" bindtap="submitConfirm">提交意见</button></view>
+      </view>
+      <view wx:if="{{canDecideRect && decideRect}}" class="card section">
+        <view class="subtitle">主业主验收第 {{decideRect.round}} 轮整改</view>
+        <view class="readonly prewrap">责任师傅：{{decideRect.workerLabel}}</view>
+        <view class="readonly prewrap">整改要求：{{decideRect.requirements}}</view>
+        <view class="readonly prewrap">师傅说明：{{decideRect.note}}</view>
+        <view class="small muted">约定完成日期：{{decideRect.dueAt}} · 提交时间：{{decideRect.submittedAtText}} · 影像 {{decideRect.media.length}} 个</view>
+        <view wx:for="{{decideRect.media}}" wx:key="id" class="small muted">影像 {{index + 1}}：{{item.mediaType === 'video' ? (item.source === 'album' ? '相册视频' : (item.source === 'file' ? '文件视频' : '现场录制')) : (item.source === 'album' ? '相册' : (item.source === 'file' ? '文件' : '现场拍摄'))}} · {{item.watermarkText}}{{item.mediaType === 'video' ? (item.durationSeconds ? ' · ' + item.durationSeconds + ' 秒' : ' · 时长未记录') : ''}}</view>
+        <view class="actions"><block wx:for="{{decideRect.media}}" wx:key="id"><button wx:if="{{item.mediaType === 'image' || item.mediaType === 'video'}}" class="secondary" disabled="{{rectMediaLoading || (sameIssuePhotos && trialRectClicked)}}" data-id="{{item.id}}" bindtap="openRectMedia">查看现场{{item.mediaType === 'video' ? '视频' : '照片'}} {{index + 1}}</button></block></view>
+        <video wx:if="{{videoPreview && videoPreview.origin === 'decide'}}" class="video" src="{{videoPreview.url}}" controls></video>
+        <view wx:if="{{rectMediaProgress}}" class="small muted gap">{{rectMediaProgress}}</view>
+        <view wx:if="{{rectMediaError}}" class="error gap">{{rectMediaError}}</view>
+        <view wx:if="{{decideNotice}}" class="notice warning gap">{{decideNotice}}</view>
+        <view class="chips gap"><button class="chip {{decideForm.decision === 'accept' ? 'selected' : ''}}" data-value="accept" bindtap="setDecideDecision">验收通过</button><button wx:if="{{!trialOnly}}" class="chip {{decideForm.decision === 'reject' ? 'selected' : ''}}" data-value="reject" bindtap="setDecideDecision">填写原因退回</button></view>
+        <view wx:if="{{decideForm.decision === 'reject'}}" class="label">退回原因</view>
+        <textarea wx:if="{{decideForm.decision === 'reject'}}" class="field" maxlength="500" value="{{decideForm.reason}}" placeholder="填写退回原因（不超过 500 字）" bindinput="inputDecideReason"></textarea>
+        <view class="actions"><button class="primary" disabled="{{saving || detailRefreshing || detailStale}}" bindtap="submitDecide">提交验收结果</button></view>
+      </view>
+      <view wx:if="{{completed && (!canAssign || trialOnly)}}" class="card section">
+        <view class="small muted">{{draftNotice}}</view>
+        <button class="secondary" disabled="{{detailRefreshing}}" bindtap="startNew">开启新的一笔（新编号）</button>
+      </view>
+    </block>
+
+    <view wx:if="{{unknownResult}}" class="notice warning gap">提交结果未知：{{submitError}}</view>
+    <view wx:if="{{submitError && !unknownResult}}" class="error gap">{{submitError}}</view>
+    <view wx:if="{{saveProgress}}" class="small muted gap">{{saveProgress}}</view>
+
+    <view class="subtitle section">处理历史（按版本）</view>
+    <view wx:for="{{history}}" wx:key="id" class="card gap">
+      <view class="row"><view class="subtitle">版本 {{item.version}} · {{item.actionLabel}}</view><view class="small muted">{{item.actorLabel}}（{{item.actorRole}}）</view></view>
+      <view class="readonly prewrap gap">{{item.note}}</view>
+      <view wx:if="{{item.facts.stage}}" class="small muted">登记时关联阶段：{{item.facts.stage}}</view>
+      <view wx:if="{{item.facts.outcome}}" class="small muted">检查结论：{{item.facts.outcome === 'need_fix' ? '需整改' : '无需整改'}}</view>
+      <view wx:if="{{item.facts.note && item.action === 'reviewIssue'}}" class="readonly prewrap gap">检查说明：{{item.facts.note}}</view>
+      <view wx:if="{{item.facts.basis}}" class="readonly prewrap gap">文字依据：{{item.facts.basis}}</view>
+      <view wx:if="{{item.decisionText}}" class="small muted">{{item.decisionText}}</view>
+      <view wx:if="{{item.facts.reason}}" class="readonly prewrap gap">{{item.reasonLabel}}：{{item.facts.reason}}</view>
+      <view wx:if="{{item.facts.round}}" class="small muted">整改轮次：第 {{item.facts.round}} 轮{{item.facts.workerLabel ? ' · 责任师傅 ' + item.facts.workerLabel : ''}}</view>
+      <view wx:if="{{item.facts.requirements}}" class="readonly prewrap gap">整改要求：{{item.facts.requirements}}</view>
+      <view wx:if="{{item.facts.dueAt}}" class="small muted">约定完成日期：{{item.facts.dueAt}}</view>
+      <view class="small muted">状态：<block wx:if="{{item.beforeStatus}}">{{statusLabels[item.beforeStatus] || item.beforeStatus}} → </block>{{statusLabels[item.afterStatus] || item.afterStatus}} · {{item.createdAtText}}</view>
+    </view>
+    <view wx:if="{{pagination.hasMore}}" class="card"><button class="secondary" disabled="{{loadMoreBusy}}" bindtap="loadMoreHistory">加载更多历史</button></view>
+  </block>
+</view>

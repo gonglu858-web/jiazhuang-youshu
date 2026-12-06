@@ -1,0 +1,116 @@
+<view class="page">
+  <view class="title">{{workerOnly ? '施工任务' : tasksOnly ? '增项待办' : '增项变更'}}</view>
+  <view wx:if="{{projectName}}" class="muted">{{projectName}}</view>
+  <view wx:if="{{notice}}" class="notice">{{notice}}</view>
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{loading}}" class="notice">正在读取…</view>
+  <button wx:if="{{error && !loading}}" class="secondary" bindtap="refresh" disabled="{{busy}}">重新读取</button>
+  <view wx:if="{{pending}}" class="card">
+    <view class="subtitle">原笔待核对</view>
+    <view>{{labels[pending.input.operation]}} · {{pending.items.length}} 份依据或影像</view>
+    <button wx:if="{{endOld}}" class="primary" bindtap="endPending" disabled="{{busy}}">{{legacyLocked ? '核对并结束过期改版' : reselect ? '核对原派工并重新选人' : '核对原笔并查看新版'}}</button>
+    <block wx:elif="{{legacyProposal}}">
+      <view wx:for="{{fields}}" wx:key="key" class="small">{{item.label}} · {{legacyProposal[item.key]}}</view>
+      <view class="small">所属阶段 · {{legacyProposal.stage}}</view>
+      <view wx:for="{{pending.items}}" wx:key="id" class="small">{{item.name}}</view>
+      <picker range="{{trades}}" bindchange="legacyTrade" disabled="{{busy}}"><view class="field">{{legacyTradeValue || '补选本笔实际施工工种'}} ▾</view></picker>
+      <button class="primary" bindtap="saveLegacyProposal" disabled="{{busy || !legacyTradeValue}}">核对并保存原报价</button>
+    </block>
+    <block wx:elif="{{legacyLocked}}">
+      <view class="muted">旧报价暂不能补选工种，原编号已保留。</view>
+      <button class="primary" bindtap="checkLegacyReceipt" disabled="{{busy}}">重新核对原笔</button>
+    </block>
+    <button wx:else class="primary" bindtap="continuePending" disabled="{{busy}}">继续原笔</button>
+  </view>
+  <block wx:if="{{!loading && actorUserId}}">
+    <block wx:if="{{!extra && canList}}">
+      <button wx:if="{{canAdd && !pending && !operation && !tasksOnly}}" class="primary" data-op="add" bindtap="start">登记增项</button>
+      <button wx:for="{{rows}}" wx:key="id" class="batch-card" data-id="{{item.id}}" bindtap="select" disabled="{{busy}}">
+        <view class="row"><text>{{item.proposal.name}}</text><text>{{statuses[item.status]}}</text></view>
+        <view class="muted">{{item.proposal.location}} · {{item.proposal.stage}}</view>
+        <view wx:if="{{item.proposal.price}}">合计 ¥{{item.proposal.totalText}} · 工期影响 {{item.proposal.delayDays}} 天</view>
+      </button>
+      <view wx:if="{{!rows.length && !operation}}" class="muted">暂无{{tasksOnly ? '待办' : '增项'}}</view>
+      <view wx:if="{{grants.length && !tasksOnly && !pending && !operation}}" class="card">
+        <view class="subtitle">金额查看权限</view>
+        <button wx:for="{{grants}}" wx:key="index" data-id="{{item.id}}" data-role="{{item.role}}" class="secondary" bindtap="setGrant" disabled="{{busy}}">{{item.name}} · {{item.role}} · {{item.allowed ? '撤销授权' : '允许查看金额'}}</button>
+      </view>
+    </block>
+    <view wx:if="{{extra}}" class="card">
+      <button wx:if="{{!workerOnly}}" class="link" bindtap="select">返回列表</button>
+      <block wx:if="{{workerOnly}}">
+        <view class="subtitle">{{extra.name}}</view><view class="prewrap">{{extra.content}}</view>
+        <view>{{extra.location}} · {{extra.start}} 至 {{extra.end}}</view><view>{{extra.requirement}}</view>
+        <view wx:if="{{extra.instructions}}" class="prewrap">{{extra.instructions}}</view>
+      </block>
+      <block wx:else>
+        <view class="subtitle">{{extra.proposal.name}}</view>
+        <view>{{statuses[extra.status]}} · 报价第 {{extra.proposalVersion}} 版</view>
+        <view>{{extra.proposal.location}} · {{extra.proposal.stage}}</view>
+        <view wx:if="{{extra.proposal.trade}}">施工工种：{{extra.proposal.trade}}</view>
+        <view wx:elif="{{extra.status === 'approved' || extra.status === 'assigned'}}" class="notice">旧报价缺少施工工种。开工前请核实工种，改版并重新确认。</view>
+        <view wx:elif="{{extra.status === 'working' || extra.status === 'returned'}}" class="notice">本笔旧报价缺少施工工种，暂无法核实改派资格。</view>
+        <view class="prewrap">{{extra.proposal.content}}</view>
+        <view wx:if="{{extra.workerText}}">责任师傅：{{extra.workerText}}</view>
+        <view wx:if="{{extra.proposal.reason}}" class="prewrap">{{extra.proposal.reason}}</view>
+        <view>工期影响 {{extra.proposal.delayDays}} 天</view>
+        <view wx:if="{{extra.proposal.price}}">材料费 ¥{{extra.proposal.materialText}} · 人工费 ¥{{extra.proposal.laborText}} · 合计 ¥{{extra.proposal.totalText}}</view>
+      </block>
+      <view wx:if="{{!pending && !operation}}">
+        <button wx:for="{{extra.buttons}}" wx:key="op" class="secondary" data-op="{{item.op}}" bindtap="start" disabled="{{busy}}">{{item.label}}</button>
+      </view>
+    </view>
+    <view wx:if="{{operation && !pending}}" class="card">
+      <view class="subtitle">{{labels[operation]}}</view>
+      <block wx:if="{{showProposal}}">
+        <picker range="{{stages}}" bindchange="stage" disabled="{{busy}}"><view class="field">{{form.stage || '选择所属阶段'}} ▾</view></picker>
+        <picker range="{{trades}}" bindchange="trade" disabled="{{busy}}"><view class="field">{{form.trade || '选择实际施工工种'}} ▾</view></picker>
+        <view wx:for="{{fields}}" wx:key="key" class="field">
+          <view>{{item.label}}</view>
+          <textarea wx:if="{{item.key === 'content' || item.key === 'reason'}}" value="{{form[item.key]}}" data-key="{{item.key}}" bindinput="input" maxlength="1000" disabled="{{busy}}"/>
+          <input wx:else value="{{form[item.key]}}" data-key="{{item.key}}" bindinput="input" disabled="{{busy}}"/>
+        </view>
+      </block>
+      <block wx:if="{{operation === 'assign' || operation === 'reassign'}}">
+        <picker range="{{workers}}" range-key="name" bindchange="worker" disabled="{{busy || !workers.length}}"><view class="field">{{workerName || '选择责任师傅'}} ▾</view></picker>
+        <view wx:if="{{!workers.length}}" class="notice">当前没有可接手的同工种在册师傅。</view>
+      </block>
+      <block wx:if="{{operation === 'assign'}}">
+        <picker mode="date" value="{{startDate}}" data-key="startDate" bindchange="input" disabled="{{busy}}"><view class="field">开始日期 {{startDate}}</view></picker>
+        <picker mode="date" value="{{endDate}}" data-key="endDate" bindchange="input" disabled="{{busy}}"><view class="field">结束日期 {{endDate}}</view></picker>
+      </block>
+      <block wx:if="{{operation === 'settle'}}">
+        <view class="field">已完成工程量<input value="{{quantity}}" data-key="quantity" bindinput="input" disabled="{{busy}}"/></view>
+        <view class="field">实际费用（元）<input value="{{actual}}" data-key="actual" bindinput="input" disabled="{{busy}}"/></view>
+      </block>
+      <view wx:if="{{showNote}}" class="field">{{operation === 'settle' ? '现场情况和结算说明' : '说明或原因'}}<textarea value="{{note}}" data-key="note" bindinput="input" maxlength="1000" disabled="{{busy}}"/></view>
+      <block wx:if="{{showMedia}}">
+        <view class="muted">{{showProposal ? '至少提供一项现场照片、报价单、图纸或说明文件。' : '至少现场拍摄 3 张照片，视频可补充。'}}</view>
+        <button class="secondary" data-kind="image" bindtap="capture" disabled="{{busy}}">拍现场照片</button>
+        <button wx:if="{{showProposal}}" class="secondary" data-kind="file" bindtap="capture" disabled="{{busy}}">选取依据文件</button>
+        <button wx:else class="secondary" data-kind="video" bindtap="capture" disabled="{{busy}}">录现场视频</button>
+        <view wx:for="{{items}}" wx:key="id" class="row">
+          <image wx:if="{{item.kind === 'image'}}" class="thumb" src="{{item.path}}" mode="aspectFill"/>
+          <text>{{item.name}}</text><button class="link" data-id="{{item.id}}" bindtap="remove" disabled="{{busy}}">移除</button>
+        </view>
+      </block>
+      <button class="primary" bindtap="save" disabled="{{busy}}">保存{{labels[operation]}}</button>
+      <button class="link" bindtap="cancel" disabled="{{busy}}">取消编辑</button>
+    </view>
+    <block wx:if="{{!workerOnly && extra}}">
+      <view class="subtitle">增项历史</view>
+      <view wx:for="{{extra.history}}" wx:key="version" class="card">
+        <view>第 {{item.version}} 版 · {{labels[item.operation]}}</view>
+        <view class="small muted">{{item.by}}（{{item.role}}） · {{item.at}}</view>
+        <view wx:if="{{item.proposal}}">{{item.proposal.name}} · {{item.proposal.location}} · {{item.proposal.trade}} · 工期影响 {{item.proposal.delayDays}} 天</view>
+        <view wx:if="{{item.proposal}}">{{item.proposal.content}}</view>
+        <view wx:if="{{item.proposal.price}}">材料费 ¥{{item.proposal.materialText}} · 人工费 ¥{{item.proposal.laborText}} · 合计 ¥{{item.proposal.totalText}}</view>
+        <view wx:if="{{item.assignment}}">{{item.previousWorkerText ? item.previousWorkerText + ' → ' : ''}}{{item.workerText}} · {{item.assignment.start}} 至 {{item.assignment.end}}</view>
+        <view wx:if="{{item.settlement}}">已完成 {{item.settlement.quantity}} · 实际费用 ¥{{item.actualText}}</view>
+        <view wx:if="{{item.note}}" class="prewrap">{{item.note}}</view>
+        <button wx:for="{{item.evidence}}" wx:for-item="file" wx:key="id" class="link" data-id="{{file.id}}" data-version="{{item.version}}" bindtap="openEvidence">{{file.kind === 'file' ? file.name : file.kind === 'image' ? '查看照片' : '播放视频'}}</button>
+      </view>
+      <video wx:if="{{playing}}" src="{{playing}}" controls/>
+    </block>
+  </block>
+</view>

@@ -1,0 +1,32 @@
+{
+  "status": "candidate-not-deployed",
+  "purpose": "现场记录存储最小隔离验证：仅批准批次 temp/ 的客户端本人写入，客户端禁读，正式区不在白名单内",
+  "officialBasis": "https://docs.cloudbase.net/storage/security-rules",
+  "officialFacts": [
+    "read/write 表达式默认 false；write 覆盖上传与删除",
+    "auth.openid 为小程序端用户标识，auth.uid 为 Web 端；resource.openid 为文件创建者，resource.path 为不含桶名的相对路径",
+    "正则仅支持 .test()，路径分隔符须写为 \\/，不支持分组与取反；屏蔽目录须用白名单",
+    "修改规则后生效需 1-3 分钟",
+    "云开发控制台和服务端始终有所有文件读写权限，安全规则仅约束客户端（小程序端/Web）"
+  ],
+  "supportOriginal": {
+    "read": false,
+    "write": "auth != null && /^temp\\//.test(resource.path) && (resource.openid == auth.openid || resource.openid == auth.uid)"
+  },
+  "candidate": {
+    "read": false,
+    "write": "auth != null && /^temp\\/site-storage-check\\/20261105\\//.test(resource.path) && (resource.openid == auth.openid || resource.openid == auth.uid)"
+  },
+  "differenceFromOriginal": "把整个 temp/ 放行收窄为唯一批准批次 temp/site-storage-check/20261105/；read 仍为 false；正式区 final/ 不在允许路径内，客户端写入按默认 false 拒绝。",
+  "scope": "环境级变更：影响该环境全部云存储客户端请求，不能声称独立目录所以没有全局影响。实施前必须读取并保存当时完整规则、核对是否仍有其他用途；仅做一次受审变更。",
+  "backupRequired": true,
+  "limitedModelNote": "离线测试不再以自写等价替身覆盖规则全语义：任何本地路径/归属判定只是有限模型说明，不证明实际规则。规则中 auth.uid 分支、首次上传时 resource.openid 的赋值、客户端上传/删除的实际拒绝，以及短链签发后旧链接是否失效，全部保留为本桶平台未验证项。",
+  "rollback": "G5 回读并恢复实施前保存的完整规则；不盲目覆盖他人中途改动；恢复后回读确认；同时禁用测试入口与函数写操作。",
+  "unverified": [
+    "首次上传时 resource.openid 的实际赋值、openid/uid 缺失时的表达式语义未在本桶实测",
+    "客户端规则不限制服务端：正式区对云函数/控制台的服务端写保护需角色策略或对象条件写另证，本规则不能证明",
+    "短链签发后旧链接是否立即失效、实际过期时间是否与 maxAge 一致未验证",
+    "PRIVATE 桶是否具备不可覆盖/版本控制/条件写能力未验证"
+  ],
+  "notApproved": "本文件只是候选全文，本轮不提交云端、不改现有规则、不启用 proof、不置真九项能力。"
+}

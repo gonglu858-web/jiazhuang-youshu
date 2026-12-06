@@ -3,6 +3,26 @@ const { day, shift } = require('./date');
 const SPACES = ['全屋', '厨房', '餐厅', '前阳台', '后阳台', '洗衣房', '主卧', '次卧1', '次卧2', '儿童房', '书房', '客卫', '主卫'];
 const STAGES = ['拆改', '砌墙', '水电隐蔽工程', '防水与闭水试验', '泥瓦铺贴', '木工施工', '油漆施工', '美缝', '安装与收口', '保洁', '竣工验收与交付'];
 
+const { addStageDemo } = require('./stage-demo');
+
+function addInspectionDemo(state) {
+  const original = state.records.find(row => row.id === 'seed-record' && row.projectId === 'demo-a');
+  if (!original || state.records.some(row => row.id === 'seed-inspection') ||
+      !state.projects?.some(row => row.id === 'demo-a' && row.status !== 'completed') ||
+      !state.members?.some(row => row.projectId === 'demo-a' && row.userId === 'manager' &&
+        row.status === 'active' && row.roles.includes('管家'))) return state;
+  const date = original.date;
+  const stage = '水电隐蔽工程', trade = '水电';
+  return { ...state, records: [...state.records, {
+    id: 'seed-inspection', requestId: 'seed-inspection', projectId: 'demo-a', trade, stage,
+    authorId: 'manager', authorName: '示例管家', actorRole: '管家', kind: 'inspection', date,
+    createdAt: `${date} 15:30:00`, location: '厨房', note: '虚构示例：现场巡检影像可用于试走更正流程。',
+    scheduleSnapshot: { mode: 'inspection', trade, stage },
+    media: [1, 2, 3].map(n => ({ id: `seed-inspection-photo-${n}`, type: 'image', source: 'simulated',
+      capturedAt: `${date} 15:20:0${n}`, path: '', duration: 0 }))
+  }] };
+}
+
 function createSeed(today = day()) {
   const accounts = [
     { id: 'lead', name: '示例负责人', label: '示例负责人 · 全部项目', leader: true },
@@ -29,14 +49,23 @@ function createSeed(today = day()) {
     schedule('wood-plan', '木工', '木工施工', 'carpenter', shift(today, 5), shift(today, 9), '客厅吊顶放线及基层施工')
   ];
   const yesterday = shift(today, -1);
-  return {
+  const oldMaterialForm = { name: '示例旧批地砖', brand: '示例品牌', spec: '600×600', quantity: '8', unit: '箱',
+    date: yesterday, location: '厨房' };
+  return addStageDemo(addInspectionDemo({
     schema: 1, seedDate: today, currentUserId: 'manager', accounts,
     projects: [
-      { id: 'demo-a', name: '示例甲 · 晴川居', address: '虚构地址 · 示例楼栋 A', stage: '水电、砌墙协同施工', status: '施工中' },
+      { id: 'demo-a', name: '示例甲 · 晴川居', address: '虚构地址 · 示例楼栋 A', stage: '水电、砌墙协同施工', status: '施工中',
+        completionMaterials: { schemaVersion: 1, projectId: 'demo-a', coverage: 'complete', batches: [
+          { projectId: 'demo-a', id: 'demo-old-material', name: oldMaterialForm.name, status: 'needsEvidence' }
+        ] } },
       { id: 'demo-b', name: '示例乙 · 云杉居', address: '虚构地址 · 示例楼栋 B', stage: '尚未安排施工', status: '准备中' }
     ],
     members: [member('lead', ['负责人']), member('manager', ['管家']), member('electric', ['师傅'], ['水电']), member('helper', ['师傅'], ['水电']), member('mason', ['师傅'], ['泥瓦']), member('carpenter', ['师傅'], ['木工']), member('owner', ['主业主']), member('designer', ['设计师']), member('family', ['家庭成员']), member('exited', ['师傅'], ['水电'], 'demo-a', 'exited'), member('lead', ['负责人'], [], 'demo-b'), member('other', ['主业主'], [], 'demo-b')],
     schedules,
+    materialBatches: [{ id: 'demo-old-material', projectId: 'demo-a', version: 1, evidenceVersion: 1,
+      status: 'needsEvidence', form: oldMaterialForm, media: [], createdAt: `${yesterday} 11:00:00`,
+      history: [{ version: 1, operation: 'add', role: '管家', userId: 'manager', by: '示例管家',
+        at: `${yesterday} 11:00:00`, note: '旧示例批次，待现场补拍。', form: oldMaterialForm, media: [] }] }],
     records: [{
       id: 'seed-record', requestId: 'seed-record', projectId: 'demo-a', scheduleId: 'electric-plan', trade: '水电', stage: '水电隐蔽工程',
       authorId: 'electric', authorName: '示例水电师傅甲', actorRole: '师傅', kind: 'worker', date: yesterday, createdAt: `${yesterday} 16:30:00`,
@@ -44,7 +73,7 @@ function createSeed(today = day()) {
       scheduleSnapshot: JSON.parse(JSON.stringify(schedules[0])),
       media: [1, 2, 3].map(n => ({ id: `seed-photo-${n}`, type: 'image', source: 'simulated', capturedAt: `${yesterday} 16:20:0${n}`, path: '', duration: 0 }))
     }]
-  };
+  }), STAGES);
 }
 
-module.exports = { createSeed, SPACES, STAGES };
+module.exports = { createSeed, addInspectionDemo, SPACES, STAGES };

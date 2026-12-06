@@ -1,0 +1,74 @@
+<view class="page">
+  <view class="title">售后／保修</view>
+  <view wx:if="{{projectName}}" class="muted">{{projectName}} · 已完工</view>
+  <view wx:if="{{loading}}" class="notice">正在读取售后记录…</view>
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{notice}}" class="notice">{{notice}}</view>
+  <button wx:if="{{error && !loading}}" class="secondary" bindtap="refresh" disabled="{{busy}}">重新读取</button>
+  <block wx:if="{{!loading && actorUserId}}">
+    <view wx:if="{{pending}}" class="card">
+      <view class="subtitle">原笔待核对</view>
+      <view>{{operations[pending.operation]}} · {{pending.items.length}} 份附件</view>
+      <view wx:if="{{pending.form.title}}">{{pending.form.title}} · {{pending.form.location}}</view>
+      <view wx:if="{{pending.form.description || pending.note}}" class="prewrap">{{pending.form.description || pending.note}}</view>
+      <button wx:if="{{canEnd}}" class="secondary" bindtap="endOld" disabled="{{busy}}">核对并结束旧版本操作</button>
+      <button wx:else class="primary" bindtap="resume" disabled="{{busy}}">{{pending.textOnly ? '提交纯文字报修' : '按原编号继续'}}</button>
+      <button wx:if="{{canRemovePendingMedia}}" class="secondary" bindtap="removePendingMedia" disabled="{{busy}}">移除影像，保留报修文字</button>
+      <button wx:if="{{pending.warrantyId && !warranty}}" class="link" data-id="{{pending.warrantyId}}" bindtap="select" disabled="{{busy}}">回原报修</button>
+    </view>
+    <block wx:if="{{!warranty}}">
+      <button wx:for="{{rows}}" wx:key="id" class="batch-card" data-id="{{item.id}}" bindtap="select" disabled="{{busy}}">
+        <view class="row"><text>{{item.title}}</text><text>{{labels[item.status]}}</text></view>
+        <view class="muted">{{item.location}} · 第 {{item.version}} 版</view>
+      </button>
+      <view wx:if="{{!rows.length && !operation}}" class="muted">暂无报修</view>
+    </block>
+    <view wx:if="{{warranty}}" class="card">
+      <button class="link" bindtap="select" disabled="{{busy}}">返回售后列表</button>
+      <view class="subtitle">{{warranty.title}}</view>
+      <view class="muted">{{warranty.location}} · {{labels[warranty.status]}} · 第 {{warranty.version}} 版</view>
+      <view class="prewrap gap">{{warranty.form.description}}</view>
+    </view>
+    <view wx:if="{{!operation && !pending && actions.length}}" class="actions">
+      <button wx:for="{{actions}}" wx:key="*this" data-operation="{{item}}" class="secondary" bindtap="start" disabled="{{busy}}">{{operations[item]}}</button>
+    </view>
+    <view wx:if="{{operation && !pending}}" class="card">
+      <view class="subtitle">{{operations[operation]}}</view>
+      <block wx:if="{{operation === 'report'}}">
+        <view class="field">标题<input value="{{form.title}}" data-key="title" bindinput="input" maxlength="80" disabled="{{busy}}"/></view>
+        <view class="field">位置<input value="{{form.location}}" data-key="location" bindinput="input" maxlength="120" disabled="{{busy}}"/></view>
+        <view class="field">问题描述<textarea value="{{form.description}}" data-key="description" bindinput="input" maxlength="1000" disabled="{{busy}}"/></view>
+        <view class="muted">影像选填，每笔最多 9 张照片和 1 段 60 秒以内的视频。</view>
+        <view class="actions">
+          <button class="secondary" data-source="camera" data-type="image" bindtap="choose" disabled="{{busy}}">拍照</button>
+          <button class="secondary" data-source="camera" data-type="video" bindtap="choose" disabled="{{busy}}">录制视频</button>
+          <button class="secondary" data-source="album" data-type="image" bindtap="choose" disabled="{{busy}}">相册照片</button>
+          <button class="secondary" data-source="album" data-type="video" bindtap="choose" disabled="{{busy}}">相册视频</button>
+          <button class="secondary" data-source="file" data-type="image" bindtap="choose" disabled="{{busy}}">上传照片文件</button>
+          <button class="secondary" data-source="file" data-type="video" bindtap="choose" disabled="{{busy}}">上传视频文件</button>
+        </view>
+        <view wx:for="{{media}}" wx:key="clientKey" class="media-row">
+          <text>{{item.mediaType === 'image' ? '照片' : '视频'}}</text>
+          <button class="link" data-id="{{item.clientKey}}" bindtap="remove" disabled="{{busy}}">移除</button>
+        </view>
+      </block>
+      <view wx:else class="field">{{operation === 'close' ? '确认说明' : operations[operation]}}
+        <textarea value="{{note}}" data-key="note" bindinput="input" maxlength="1000" disabled="{{busy}}"/>
+      </view>
+      <button class="primary" bindtap="save" disabled="{{busy}}">保存</button>
+      <button class="link" bindtap="cancel" disabled="{{busy}}">取消</button>
+    </view>
+    <view wx:for="{{history}}" wx:key="version" class="card">
+      <view class="subtitle">第 {{item.version}} 版 · {{operations[item.operation]}}</view>
+      <view class="small muted"><text wx:if="{{item.actorName}}">{{item.actorName}} · </text>{{item.role}} · 账号尾号 {{item.actorLabel}} · {{item.at}} · {{labels[item.status]}}</view>
+      <view class="prewrap gap">{{item.note}}</view>
+      <view wx:for="{{item.media}}" wx:for-item="file" wx:key="id" class="media-row">
+        <text>{{file.source === 'camera' ? '拍摄时间' : '上传时间'}} {{file.capturedAt}}</text>
+        <button class="link" data-version="{{item.version}}" data-id="{{file.id}}" bindtap="openMedia" disabled="{{busy}}">
+          {{file.type === 'image' ? '预览照片' : '播放视频'}}
+        </button>
+      </view>
+    </view>
+    <video wx:if="{{playing}}" class="report-video" src="{{playing.url}}" autoplay controls/>
+  </block>
+</view>

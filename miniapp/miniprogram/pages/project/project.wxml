@@ -1,12 +1,75 @@
 <view class="page">
   <view wx:if="{{error}}" class="error">{{error}}</view>
-  <block wx:if="{{project}}">
+  <block wx:if="{{reportMode}}">
+    <view class="card">
+      <view class="subtitle">今日工种上报（只读）</view>
+      <view class="small muted gap">按服务端业务日统计当天应报、已报、待报工种；不显示记录列表、影像或发布操作。一次点击只读取一次。</view>
+    </view>
+    <view wx:if="{{reportLoading}}" class="card">
+      <view class="subtitle">正在读取</view>
+      <view class="small muted gap">正在核对当前账号的项目权限与管家角色，并读取当天的工种汇总…</view>
+    </view>
+    <view wx:elif="{{reportProject && reportState === 'ready'}}" class="card">
+      <view class="row"><view class="subtitle">{{reportProject.name}}</view><view class="badge">{{reportDate}}（服务端时间）</view></view>
+      <view class="small muted gap">应报 {{todayReport.dueCount}} 个工种 · 已报 {{todayReport.doneCount}} · 待报 {{todayReport.pendingCount}}</view>
+      <view wx:if="{{!todayReport.dueCount}}" class="small muted gap">今天没有应报工种（休息、停工、取消或不在施工日期内）。</view>
+      <view wx:else>
+        <view wx:for="{{todayReport.trades}}" wx:key="trade" wx:for-item="row" class="row">
+          <view>{{row.trade}}</view>
+          <view class="small muted">{{row.state === 'updated' ? '已更新' : '待更新'}}</view>
+        </view>
+      </view>
+      <view wx:if="{{reportStale}}" class="small muted gap">已从后台返回，以上数字可能已过期；请点「重新查看」再次核对。</view>
+      <button class="secondary" bindtap="viewTodayReport" loading="{{reportLoading}}" disabled="{{reportLoading}}">重新查看</button>
+    </view>
+    <view wx:else class="card">
+      <view class="subtitle">暂无法确认</view>
+      <view class="small muted gap">可能当前账号不是该项目管家、项目权限已变化，或本次读取失败。未取得完整且自洽的汇总时不显示零。</view>
+      <button class="secondary" bindtap="viewTodayReport" loading="{{reportLoading}}" disabled="{{reportLoading}}">重新查看</button>
+    </view>
+  </block>
+  <block wx:if="{{project && !reportMode}}">
     <view wx:if="{{mode === 'local'}}" class="notice">本地虚构示例 · {{account.name}} / {{roleText}}<view>切换身份请返回项目列表。权限只作本地交互演示。</view></view>
-    <view wx:if="{{mode === 'cloud'}}" class="notice">云端项目 · {{roleText}}<view>数据来自云数据库，所有项目成员可见。</view></view>
+    <view wx:if="{{mode === 'cloud' && recordMode}}" class="notice">现场记录云端模式 · {{roleText}}<view>记录与私有影像来自云端虚构测试项目；读取影像每次都需当前成员授权，不读取本机示例。</view></view>
+    <view wx:if="{{mode === 'cloud' && !recordMode}}" class="notice">施工安排试点 · {{roleText}}<view>数据来自云端虚构测试项目，所有项目成员可见；不读取也不写入本机示例。</view></view>
     <view class="title">{{project.name}}</view><view wx:if="{{mode === 'local'}}" class="muted gap">{{project.stage}}</view>
+    <view wx:if="{{project.status === 'completed'}}" class="badge">已完工</view>
+    <block wx:if="{{canExportArchive}}">
+      <button class="secondary" bindtap="exportProjectArchive" loading="{{archiveRunning}}" disabled="{{archiveRunning}}">导出项目档案 ZIP</button>
+      <view wx:if="{{archiveError}}" class="notice" role="alert">{{archiveError}}</view>
+      <button wx:if="{{archiveReceiptPending}}" class="secondary" bindtap="retryArchiveReceipt" disabled="{{archiveRunning}}">重新核对原档案</button>
+      <block wx:if="{{archiveFile}}">
+        <view class="notice">{{archiveOutcome || '已生成并保存，待取件'}} · {{archiveFile.filename}}</view>
+        <button wx:if="{{archiveDeliveryCheck}}" class="secondary" bindtap="checkArchiveDelivery" disabled="{{archiveRunning}}">核对收件结果</button>
+        <button class="secondary" bindtap="collectProjectArchive" disabled="{{archiveRunning || archiveCollectDisabled}}">领取 ZIP 文件</button>
+      </block>
+    </block>
+    <button wx:if="{{mode === 'local' || cloudMaterialAllowed}}" class="secondary" bindtap="openMaterials">材料进场与批次</button>
+    <button wx:if="{{mode === 'local' || cloudMaterialAllowed}}" class="secondary" bindtap="openDesigns">设计图纸</button>
+    <button wx:if="{{project.status === 'completed' && (mode === 'local' || cloudMaterialAllowed)}}" class="secondary" bindtap="openWarranty">售后／保修</button>
+    <button wx:if="{{canListExtras}}" class="secondary" bindtap="openExtras">增项变更</button>
+    <button wx:if="{{mode === 'local' && stageEntry}}" class="secondary" bindtap="openStageAcceptance">{{stageEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && masonryEntry}}" class="secondary" data-stage="砌墙" bindtap="openStageAcceptance">{{masonryEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && utilitiesEntry}}" class="secondary" data-stage="水电隐蔽工程" bindtap="openStageAcceptance">{{utilitiesEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && waterproofEntry}}" class="secondary" data-stage="防水与闭水试验" bindtap="openStageAcceptance">{{waterproofEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && tilingEntry}}" class="secondary" data-stage="泥瓦铺贴" bindtap="openStageAcceptance">{{tilingEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && carpentryEntry}}" class="secondary" data-stage="木工施工" bindtap="openStageAcceptance">{{carpentryEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && paintingEntry}}" class="secondary" data-stage="油漆施工" bindtap="openStageAcceptance">{{paintingEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && groutingEntry}}" class="secondary" data-stage="美缝" bindtap="openStageAcceptance">{{groutingEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && installationEntry}}" class="secondary" data-stage="安装与收口" bindtap="openStageAcceptance">{{installationEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && cleaningEntry}}" class="secondary" data-stage="保洁" bindtap="openStageAcceptance">{{cleaningEntry.label}}</button>
+    <button wx:if="{{mode === 'local' && completionEntry}}" class="secondary" data-stage="竣工验收与交付" bindtap="openStageAcceptance">{{completionEntry.label}}</button>
     <view wx:if="{{mode === 'local'}}" class="actions"><button class="secondary" bindtap="members">项目成员</button><button wx:if="{{isWorker}}" class="primary" disabled="{{!postOptions.length}}" bindtap="publish">发布今日现场记录</button></view>
+    <view wx:if="{{mode === 'cloud' && recordMode && isWorker}}" class="actions"><button class="primary" bindtap="publish">发布今日现场记录</button><view class="small muted gap">当天无安排或项目停写时，仍可进入核对本人既有未决提交；新上传与新发布按原门槛拒绝。</view></view>
+    <view wx:if="{{mode === 'cloud' && recordMode && inspectionAllowed}}" class="actions"><button class="{{isWorker ? 'secondary' : 'primary'}}" bindtap="publishInspection">发布现场巡检</button><view class="small muted gap">管家巡检使用管家身份与巡检类别，不替代对应工种师傅当天的施工记录，也不把该工种标为今日已更新。</view></view>
     <view wx:if="{{mode === 'local' && isWorker && !postOptions.length}}" class="small muted gap">今天未安排本人获授权工种施工，无需每日更新。</view>
-    <view class="tabs"><button class="{{tab === 'plans' ? 'active' : ''}}" data-tab="plans" bindtap="setTab">施工安排</button><button wx:if="{{mode === 'local'}}" class="{{tab === 'records' ? 'active' : ''}}" data-tab="records" bindtap="setTab">现场记录</button></view>
+    <view wx:if="{{issueEntryAllowed}}" class="card section">
+      <view class="subtitle">问题登记与检查确认（文字 MVP）</view>
+      <view class="small muted gap">文字登记、管家检查说明、需整改派工、责任师傅提交当前轮整改、当前主业主认可或异议退回、整改验收与完整历史；需整改事项保持未结束，当前主业主可在问题详情查看本轮照片并通过或退回。</view>
+      <button class="secondary" bindtap="openIssues">进入问题登记与检查</button>
+    </view>
+    <view wx:if="{{!issueEntryAllowed && issueEntryReason}}" class="small muted gap">问题登记与检查：{{issueEntryReason}}</view>
+    <view class="tabs"><button class="{{tab === 'plans' ? 'active' : ''}}" data-tab="plans" bindtap="setTab">施工安排</button><button wx:if="{{mode === 'local' || siteRecordsEnabled}}" class="{{tab === 'records' ? 'active' : ''}}" data-tab="records" bindtap="setTab">现场记录</button></view>
     <block wx:if="{{tab === 'plans'}}">
       <view class="card">
         <view class="row"><view class="subtitle">按日期查看</view><button class="link" bindtap="returnToday">回到今天</button></view>
@@ -15,30 +78,83 @@
         <button wx:if="{{canManage}}" class="primary" bindtap="addPlan">新增施工安排</button>
       </view>
       <view wx:for="{{schedules}}" wx:key="id" class="card" bindtap="editPlan" data-id="{{item.id}}">
+        <block wx:if="{{item.extraWork}}">
+          <view class="subtitle">{{item.name}}</view>
+          <view class="gap">{{item.start}} 至 {{item.end}} · {{item.location}}</view>
+          <view class="prewrap">{{item.content}}</view><view class="small muted">{{item.requirement}}</view>
+        </block>
+        <block wx:else>
         <view class="row"><view class="subtitle">{{item.trade}} · {{item.stage}}</view><view class="badge {{item.status.tone}}">{{item.status.text}}</view></view>
         <view class="gap">{{item.start}} 至 {{item.end}}</view><view class="small muted">主要上传责任人：{{item.workerName}}</view>
         <view class="label">本次施工内容</view><view class="prewrap">{{item.content}}</view><view class="gap">预计完成日期：{{item.expected}}</view>
         <view wx:if="{{item.restText}}" class="small muted gap">休息／停工：{{item.restText}}</view><view wx:if="{{mode === 'local'}}" class="small muted gap">第 {{item.version}} 版 · {{item.updatedBy}}维护</view>
         <button wx:if="{{canManage && mode === 'local'}}" class="secondary" data-id="{{item.id}}" bindtap="editPlan">调整安排</button>
+        </block>
       </view>
       <view wx:if="{{mode === 'cloud' && pagination.hasMore}}" class="card"><button class="secondary" loading="{{loading}}" disabled="{{loading}}" bindtap="loadMoreCloud">加载更多</button></view>
       <view wx:if="{{!schedules.length}}" class="card empty">暂无施工安排</view>
     </block>
     <block wx:if="{{mode === 'local' && tab === 'records'}}">
       <view class="card"><view class="row"><view class="subtitle">现场记录 · {{records.length}} 条</view><button class="link" bindtap="allRecords">查看全部</button></view><picker mode="date" value="{{recordDate || today}}" bindchange="filterRecords"><view class="field gap">{{recordDate || '全部日期（点此按日期筛选）'}} ▾</view></picker><view class="small muted gap">本机发布后立即对同项目示例成员可见，无需管家逐条审核。</view></view>
+      <button wx:if="{{canManage}}" class="secondary" bindtap="toggleSiteCorrectionQueue">{{correctionQueue ? '查看全部现场记录' : '筛选待确认更正'}}</button>
       <view wx:for="{{records}}" wx:key="id" wx:for-item="record" class="card">
         <view class="row"><view class="subtitle">{{record.trade}} · {{record.location}}</view><view class="badge">{{record.simulated ? '含模拟影像' : '本机相机测试'}}</view></view>
         <view class="small muted gap">{{record.authorName}} / {{record.actorRole}} · {{record.createdAt}}</view><view class="gap prewrap">{{record.note}}</view>
-        <view class="readonly gap"><view class="small muted">发布时的施工安排 · 第 {{record.scheduleSnapshot.version}} 版</view><view class="gap prewrap">本次施工内容：{{record.scheduleSnapshot.content}}</view><view class="small gap">预计完成日期：{{record.scheduleSnapshot.expected}}</view></view>
+        <view wx:if="{{record.kind === 'inspection'}}" class="readonly gap">管家现场巡检 · {{record.stage}} · {{record.trade}}</view>
+        <view wx:else class="readonly gap"><view class="small muted">发布时的施工安排 · 第 {{record.scheduleSnapshot.version}} 版</view><view class="gap prewrap">本次施工内容：{{record.scheduleSnapshot.content}}</view><view class="small gap">预计完成日期：{{record.scheduleSnapshot.expected}}</view></view>
         <view class="media-grid"><view wx:for="{{record.images}}" wx:key="id" wx:for-item="media" class="media-item">
           <view wx:if="{{media.source === 'simulated'}}" class="media-placeholder">示例照片<view>非现场影像</view></view>
           <image wx:else class="media-image" src="{{media.path}}" mode="aspectFill" data-path="{{media.path}}" data-record="{{record.id}}" bindtap="previewImage" binderror="mediaFailed" />
           <view class="media-time">{{media.source === 'simulated' ? '模拟时间' : '本机拍摄时间'}} {{media.capturedAt}}</view>
         </view></view>
         <block wx:for="{{record.videos}}" wx:key="id" wx:for-item="media"><view wx:if="{{media.source === 'simulated'}}" class="readonly gap">模拟视频 · {{media.duration}} 秒（无真实视频文件）</view><video wx:else class="video" src="{{media.path}}" controls binderror="mediaFailed" /><view class="media-time">{{media.source === 'simulated' ? '模拟时间' : '本机录制时间'}} {{media.capturedAt}}</view></block>
-        <view class="small muted gap">已发布记录保留。本地试用暂不提供影像更正流程。</view>
+        <button wx:if="{{record.kind === 'worker'}}" class="secondary" data-record="{{record.id}}" bindtap="openSiteCorrection">{{record.correctionPending ? '查看待确认更正' : '记录详情与影像更正'}}</button>
+        <button wx:if="{{record.kind === 'inspection'}}" class="secondary" data-record="{{record.id}}" bindtap="openSiteCorrection">巡检详情与影像更正</button>
+        <button wx:if="{{record.pendingInspectionCorrectionId}}" class="secondary" data-record="{{record.id}}" data-review="{{record.pendingInspectionCorrectionId}}" bindtap="openSiteCorrection">打开待确认巡检更正</button>
       </view>
-      <view wx:if="{{!records.length}}" class="card empty">{{recordDate ? '所选日期暂无现场记录' : '暂无现场记录'}}<view class="small gap">记录发布后会显示在这里。</view></view>
+      <view wx:if="{{!records.length}}" class="card empty">{{correctionQueue ? '暂无待确认更正' : (recordDate ? '所选日期暂无现场记录' : '暂无现场记录')}}</view>
+    </block>
+    <block wx:if="{{siteRecordsEnabled && tab === 'records'}}">
+      <view wx:if="{{reportState === 'ready'}}" class="card">
+        <view class="row"><view class="subtitle">今日工种上报 · {{todayReport.date}}（服务端时间）</view></view>
+        <view class="small muted gap">应报 {{todayReport.dueCount}} 个工种 · 已报 {{todayReport.doneCount}} · 待报 {{todayReport.pendingCount}}</view>
+        <view wx:if="{{!todayReport.dueCount}}" class="small muted gap">今天没有应报工种（休息、停工、取消或不在施工日期内）。</view>
+        <view wx:else>
+          <view wx:for="{{todayReport.trades}}" wx:key="trade" wx:for-item="row" class="row">
+            <view>{{row.trade}}</view>
+            <view class="small muted">{{row.state === 'updated' ? '已更新' : '待更新'}}</view>
+          </view>
+        </view>
+      </view>
+      <view class="card"><view class="row"><view class="subtitle">云端现场记录 · {{siteRecords.length}} 条</view></view><view class="small muted gap">发布后立即对同项目成员可见，不加管家审核；影像为私有对象，逐次授权读取。</view></view>
+      <button wx:if="{{inspectionAllowed}}" class="secondary" bindtap="toggleSiteCorrectionQueue">{{correctionQueue ? '查看全部现场记录' : '筛选待确认更正'}}</button>
+      <view wx:if="{{mediaRestorePending}}" class="small muted gap">正在重新核对当前账号、项目访问权与记录；核对完成前不显示原影像。</view>
+      <view wx:if="{{recordMediaNotice}}" class="small muted gap">{{recordMediaNotice}}</view>
+      <view wx:for="{{siteRecords}}" wx:key="id" wx:for-item="record" class="card">
+        <view class="row"><view class="subtitle">{{record.location}}</view><view class="badge">{{record.kind === 'worker' ? '师傅记录' : (record.kind === 'inspection' ? '管家现场巡检' : '其它记录')}}</view></view>
+        <view class="small muted gap">{{record.authorLabel}} · {{record.actorRole}} · {{record.publishedAt}}（服务端时间）</view>
+        <view class="gap prewrap">{{record.note}}</view>
+        <view class="readonly gap">
+          <view class="small muted">{{record.kind === 'inspection' ? '巡检关联的阶段与工种' : '发布时冻结的施工安排 · 第 ' + record.scheduleSnapshot.version + ' 版'}}</view>
+          <view class="gap prewrap">{{record.scheduleSnapshot.trade}} · {{record.scheduleSnapshot.stage}}</view>
+          <view wx:if="{{record.kind !== 'inspection'}}" class="gap prewrap">{{record.scheduleSnapshot.content}}</view>
+          <view class="small muted">{{record.kind === 'inspection' ? '巡检属于补充记录，不计入师傅当日上报。' : '拍摄时间由设备上报；之后调整安排不改写本快照。'}}</view>
+        </view>
+        <view class="small muted gap">{{record.media.length}} 个影像（至少 3 张照片或 1 段视频）</view>
+        <button wx:if="{{record.kind === 'worker'}}" class="secondary" data-record="{{record.id}}" bindtap="openSiteCorrection">{{record.correctionPending ? '查看待确认更正' : '记录详情与影像更正'}}</button>
+        <button wx:if="{{record.kind === 'inspection'}}" class="secondary" data-record="{{record.id}}" bindtap="openSiteCorrection">巡检详情与影像更正</button>
+        <button wx:if="{{record.pendingInspectionCorrectionId}}" class="secondary" data-record="{{record.id}}" data-review="{{record.pendingInspectionCorrectionId}}" bindtap="openSiteCorrection">打开待确认巡检更正</button>
+        <button class="secondary" data-record="{{record.id}}" bindtap="loadMedia" loading="{{record.mediaLoading}}" disabled="{{record.mediaLoading}}">查看私有影像（逐次授权）</button>
+        <view wx:if="{{record.mediaLoading}}" class="small muted gap">正在逐张获取授权链接，请稍候…</view>
+        <view class="media-grid"><view wx:for="{{record.mediaRows}}" wx:key="id" wx:for-item="media" class="media-item">
+          <image wx:if="{{media.mediaType === 'image'}}" class="media-image" src="{{media.url}}" mode="aspectFill" data-record="{{record.id}}" data-url="{{media.url}}" bindtap="previewSiteMedia" />
+          <video wx:else class="video" src="{{media.url}}" controls show-fullscreen-btn="{{true}}" />
+          <view class="media-time">{{media.watermarkText}}</view>
+        </view></view>
+        <view wx:if="{{record.mediaRows.length}}" class="small muted gap">影像为逐次授权的短期链接（请求 {{record.mediaRows[0].requestedMaxAgeSeconds}} 秒、平台返回 {{record.mediaRows[0].platformMaxAgeSeconds}} 秒；实际到期时间未经验证），已发出的链接与本机已下载副本不受撤权影响。</view>
+      </view>
+      <view wx:if="{{recordPagination.hasMore}}" class="card"><button class="secondary" loading="{{recordLoading}}" disabled="{{recordLoading}}" bindtap="loadMoreSiteRecords">加载更多现场记录</button></view>
+      <view wx:if="{{!siteRecords.length && !mediaRestorePending}}" class="card empty">{{correctionQueue ? '暂无待确认更正' : '暂无现场记录'}}</view>
     </block>
   </block>
 </view>

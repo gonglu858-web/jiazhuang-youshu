@@ -25,8 +25,7 @@ export const WATERPROOF_NODE_TEMPLATES=[
  {id:'first-start',name:'第一遍防水完成＋第一次闭水开始',timeLabel:'第一次闭水开始时间',noteLabel:'第一遍防水完成情况、起始水位和现场说明',defaultTime:'2026-09-10T09:00',defaultNote:'第一遍防水完成，关键节点完整；已注水并记录起始水位。'},
  {id:'first-end',name:'第一次闭水结束',timeLabel:'第一次闭水结束时间',noteLabel:'结束水位和渗漏检查结果',defaultTime:'2026-09-13T09:00',defaultNote:'水位稳定；楼下顶面及相邻墙面未发现渗漏或湿痕。'},
  {id:'backfill',name:'卫生间回填完成',timeLabel:'回填完成时间',noteLabel:'回填材料、范围和现场情况',defaultTime:'2026-09-13T12:00',defaultNote:'第一次闭水通过后完成卫生间回填，回填前后现场情况已检查。'},
- {id:'second-start',name:'第二遍防水完成＋第二次闭水开始',timeLabel:'第二次闭水开始时间',noteLabel:'第二遍防水完成情况、起始水位和现场说明',defaultTime:'2026-09-14T09:00',defaultNote:'回填后第二遍防水完成，关键节点完整；已注水并记录起始水位。'},
- {id:'second-end',name:'第二次闭水结束',timeLabel:'第二次闭水结束时间',noteLabel:'结束水位和渗漏检查结果',defaultTime:'2026-09-16T09:00',defaultNote:'水位稳定；楼下顶面及相邻墙面未发现渗漏或湿痕。'}
+ {id:'second-coat',name:'第二遍防水完成',timeLabel:'第二遍防水完成时间',noteLabel:'施工范围、关键部位和防水层完成情况',defaultTime:'2026-09-14T09:00',defaultNote:''}
 ];
 
 export const STAGE_TEMPLATES=[
@@ -66,7 +65,6 @@ export const STAGE_TEMPLATES=[
   '第一遍防水完成后进行第一次闭水试验，时间不少于 72 小时；记录开始时间、结束时间和水位，并检查楼下顶面及相邻墙面，没有渗漏或湿痕才算通过。',
   '第一次闭水试验通过后进行卫生间回填，并记录回填前后的现场情况。',
   '卫生间回填完成后再做一遍防水，检查防水范围、关键节点和防水层完整性。',
-  '第二遍防水完成后进行第二次闭水试验，时间不少于 48 小时；再次记录时间、水位和渗漏检查结果。第二次闭水通过后，才允许本阶段进入最终验收。',
   '验收通过后做好防水层保护，避免后续施工造成破坏。'
  ]},
  {id:'st2',name:'泥瓦铺贴',trade:'泥瓦工',checks:[
@@ -152,7 +150,7 @@ const stageRecord=(template,overrides={})=>({id:template.id,name:template.name,t
 const canonicalStages=(overrides={})=>STAGE_TEMPLATES.map(t=>stageRecord(t,overrides[t.id]||{}));
 
 export function seed(){return {
- version:1,stageAcceptancePolicy:2,mediaPolicy:2,stageCatalogPolicy:2,finalChecklistPolicy:1,teamRolePolicy:1,extraPolicy:1,waterproofNodePolicy:1,projects:[{
+ version:1,stageAcceptancePolicy:2,mediaPolicy:2,stageCatalogPolicy:2,finalChecklistPolicy:1,teamRolePolicy:1,extraPolicy:1,waterproofNodePolicy:2,projects:[{
   id:'p1',name:'云栖花园 · 3栋1202',area:'128㎡',layout:'三室两厅',start:'2026-08-29',keeper:'陈管家',status:'施工中',
   members:[{id:'director',name:'周负责人',role:'director'},{id:'keeper',name:'陈管家',role:'keeper'},{id:'designer',name:'沈设计师',role:'designer'},{id:'owner',name:'林女士',role:'owner'},{id:'family',name:'林先生',role:'family'},{id:'w1',name:'张师傅',role:'worker',trade:'水电工'},{id:'w2',name:'李师傅',role:'worker',trade:'泥瓦工'},{id:'w3',name:'王师傅',role:'worker',trade:'木工'},{id:'w4',name:'赵师傅',role:'worker',trade:'油漆工'},{id:'w5',name:'孙师傅',role:'worker',trade:'拆改工'},{id:'w6',name:'吴师傅',role:'worker',trade:'防水工'},{id:'w7',name:'郑师傅',role:'worker',trade:'美缝工'},{id:'w8',name:'冯师傅',role:'worker',trade:'安装工'},{id:'w9',name:'钱师傅',role:'worker',trade:'保洁工'}],
   applications:[{id:'a1',name:'刘师傅',role:'worker',trade:'泥瓦工',status:'pending'}],
@@ -176,7 +174,7 @@ export function migrateStageCatalog(state){
  const next=structuredClone(state);let addedStages=0;
  for(const p of next.projects){
   const oldStages=Array.isArray(p.stages)?p.stages:[],byId=new Map(oldStages.map(s=>[s.id,s]));
-  const stages=STAGE_TEMPLATES.map(template=>{const old=byId.get(template.id);if(!old){addedStages++;return stageRecord(template);}return {...old,id:template.id,name:template.name,trade:template.trade,order:template.order,kind:template.kind||'',submitterRole:template.submitterRole,checklist:structuredClone(template.checks),applications:old.applications||[],media:old.media||[],submission:old.submission||null,snapshots:old.snapshots||[],history:old.history||[]};});
+  const stages=STAGE_TEMPLATES.map(template=>{const old=byId.get(template.id);if(!old){addedStages++;return stageRecord(template);}return {...old,id:template.id,name:template.name,trade:template.trade,order:template.order,kind:template.kind||'',submitterRole:template.submitterRole,checklist:structuredClone(template.checks),...(template.kind==='waterproof'&&old.checklist?.length===10?{waterproofLegacyChecklist:old.checklist}:{}),applications:old.applications||[],media:old.media||[],submission:old.submission||null,snapshots:old.snapshots||[],history:old.history||[]};});
   const canonicalIds=new Set(STAGE_TEMPLATES.map(s=>s.id));p.stages=[...stages,...oldStages.filter(s=>!canonicalIds.has(s.id))];p.afterSales=Array.isArray(p.afterSales)?p.afterSales:[];
   if(p.id==='p1')for(const [id,name,trade] of [['w5','孙师傅','拆改工'],['w6','吴师傅','防水工'],['w7','郑师傅','美缝工'],['w8','冯师傅','安装工'],['w9','钱师傅','保洁工']])if(!p.members.some(m=>m.id===id))p.members.push({id,name,role:'worker',trade});
  }
@@ -208,10 +206,15 @@ export function migrateExtraPolicy(state){
  next.extraPolicy=1;return {state:next,changed:true};
 }
 export function migrateWaterproofNodePolicy(state){
- if(state.waterproofNodePolicy===1)return {state,changed:false};
+ if(state.waterproofNodePolicy===2)return {state,changed:false};
  const next=structuredClone(state);
- for(const p of next.projects||[])for(const s of p.stages||[])if(s.kind==='waterproof'||s.id==='st-waterproof')s.waterproofNodes=Array.isArray(s.waterproofNodes)?s.waterproofNodes:[];
- next.waterproofNodePolicy=1;return {state:next,changed:true};
+ const checklist=STAGE_TEMPLATES.find(stage=>stage.kind==='waterproof').checks;
+ for(const p of next.projects||[])for(const s of p.stages||[])if(s.kind==='waterproof'||s.id==='st-waterproof'){
+   if(s.checklist?.length===10)s.waterproofLegacyChecklist=s.checklist;
+   s.checklist=structuredClone(checklist);
+   s.waterproofNodes=Array.isArray(s.waterproofNodes)?s.waterproofNodes:[];
+ }
+ next.waterproofNodePolicy=2;return {state:next,changed:true};
 }
 
 export function dailyStatus(p,s,date=TODAY){if(date<s.start||date>s.end||(s.excluded||[]).includes(date))return '未安排施工';return p.feed.some(f=>f.trade===s.trade&&f.date===date&&(f.publisherRole||'worker')==='worker')?'今日已更新':'今日待更新';}
@@ -222,7 +225,7 @@ export function materialEvidenceReady(media=[]){const counts=onsiteEvidenceCount
 export function pendingCounts(p){return {issues:p.issues.filter(i=>['review','explanation'].includes(i.status)).length,stages:p.stages.filter(s=>s.status==='review').length,materials:p.materials.filter(m=>m.status==='pending'&&materialEvidenceReady(m.media)).length,extras:(p.extras||[]).filter(x=>['extra_pending','extra_review','extra_cancel_pending','extra_settlement'].includes(x.status)).length};}
 export function extraVisibleToActor(extra,actor){return actor.role!=='worker'||(extra.confirmedVersion===extra.version&&extra.worker===actor.worker&&!!extra.start&&!!extra.end);}
 export function createFinalTrialState(source){const next=structuredClone(source),p=next.projects.find(project=>project.id==='p1');if(!p)throw Error('没有可用于竣工试用的演示项目');if(p.status==='已完工')throw Error('原项目已完工，请使用未完工项目试用竣工流程');p.finalTrial={kind:'final-flow',sourceName:p.name,actualBlockers:finalStageBlockers(p)};p.name+=' · 竣工试用副本';return next;}
-export function finalStageBlockers(p){if(p.finalTrial?.kind==='final-flow')return [];const previous=STAGE_TEMPLATES.filter(s=>s.kind!=='final').map(t=>p.stages.find(s=>s.id===t.id)).filter(s=>s?.status!=='passed'),issues=p.issues.filter(i=>!['closed','acknowledged'].includes(i.status)),materials=p.materials.filter(m=>m.status!=='confirmed'||!materialEvidenceReady(m.media)),blockers=[];if(previous.length)blockers.push(`前面还有 ${previous.length} 个阶段未通过`);if(issues.length)blockers.push(`还有 ${issues.length} 个项目问题未处理结束`);if(materials.length)blockers.push(`还有 ${materials.length} 个材料批次未确认或需补拍`);return blockers;}
+export function finalStageBlockers(p){if(p.finalTrial?.kind==='final-flow')return [];const previous=STAGE_TEMPLATES.filter(s=>s.kind!=='final').map(t=>p.stages.find(s=>s.id===t.id)).filter(s=>s?.status!=='passed'||s.kind==='waterproof'&&!waterproofApproved(s)),issues=p.issues.filter(i=>!['closed','acknowledged'].includes(i.status)),materials=p.materials.filter(m=>m.status!=='confirmed'||!materialEvidenceReady(m.media)),blockers=[];if(previous.length)blockers.push(`前面还有 ${previous.length} 个阶段未通过`);if(issues.length)blockers.push(`还有 ${issues.length} 个项目问题未处理结束`);if(materials.length)blockers.push(`还有 ${materials.length} 个材料批次未确认或需补拍`);return blockers;}
 
 function requireRole(actor,...roles){if(!roles.includes(actor.role))throw Error('当前身份不能执行此操作');}
 function required(value,label){if(typeof value!=='string'||!value.trim())throw Error(`请填写${label}`);return value.trim();}
@@ -240,7 +243,95 @@ function nonNegative(value,label){const n=Number(value);if(!Number.isFinite(n)||
 function extraEvidenceRequired(data){const evidence=[...(data.media||[]),...(data.files||[])];if(!evidence.length)throw Error('请至少提供现场照片、报价单或相关图纸中的一项依据');if(evidence.some(x=>!['image','pdf','dwg','file'].includes(x?.kind)))throw Error('增项依据只支持现场照片、报价单、说明文件或相关图纸');return evidence;}
 function extraSnapshot(data,version,evidence){const materialCost=nonNegative(data.materialCost,'材料费'),laborCost=nonNegative(data.laborCost,'人工费'),delayDays=nonNegative(data.delayDays,'延期天数');return {version,name:required(data.name,'增项名称'),location:required(data.location,'施工位置'),stage:required(data.stage,'所属阶段'),reason:required(data.reason,'增项原因／类别'),content:required(data.content,'施工内容'),materialCost,laborCost,totalCost:Math.round((materialCost+laborCost)*100)/100,delayDays,evidence};}
 function checklistRequired(stage,checks){const selected=new Set(Array.isArray(checks)?checks:[]),missing=stage.checklist.filter(c=>!selected.has(c.id));if(missing.length)throw Error(`请完成本阶段全部验收检查项，还差 ${missing.length} 项`);return stage.checklist.map(c=>c.id);}
-function waterproofNodesRequired(stage){const records=stage.waterproofNodes||[],byId=new Map(records.map(record=>[record.id,record]));if(WATERPROOF_NODE_TEMPLATES.some(node=>!byId.has(node.id)))throw Error(`请先完成全部 5 个防水节点记录，当前已完成 ${records.length}/5`);const firstStart=byId.get('first-start'),firstEnd=byId.get('first-end'),secondStart=byId.get('second-start'),secondEnd=byId.get('second-end'),firstHours=(Date.parse(firstEnd.occurredAt)-Date.parse(firstStart.occurredAt))/3600000,secondHours=(Date.parse(secondEnd.occurredAt)-Date.parse(secondStart.occurredAt))/3600000;if(firstHours<72)throw Error('第一次闭水试验时间不得少于 72 小时');if(secondHours<48)throw Error('第二次闭水试验时间不得少于 48 小时');return {firstStart:firstStart.occurredAt,firstEnd:firstEnd.occurredAt,firstHours,firstWaterLevel:firstEnd.note,backfillConfirmed:true,secondWaterproofConfirmed:true,secondStart:secondStart.occurredAt,secondEnd:secondEnd.occurredAt,secondHours,secondWaterLevel:secondEnd.note,nodeIds:WATERPROOF_NODE_TEMPLATES.map(node=>node.id)};}
+const soakHours = { 'first-end': 72 };
+const oldWaterproofIds = ['first-start', 'first-end', 'backfill', 'second-start', 'second-end'];
+
+export function waterproofProgress(stage) {
+  const records = stage.waterproofNodes || [];
+  for (const [index, node] of WATERPROOF_NODE_TEMPLATES.entries()) {
+    const record = records[index];
+    if (record?.id !== node.id) return { completed: index, next: node.id };
+    if (soakHours[node.id] && record.outcome !== 'passed') {
+      return { completed: index, [record.outcome === 'failed' ? 'restart' : 'unverified']: node.id };
+    }
+  }
+  return { completed: WATERPROOF_NODE_TEMPLATES.length };
+}
+
+function validateSoakTimes(stage, records) {
+  for (const [index, record] of records.entries()) {
+    const time = dateTimeValue(record.occurredAt, '节点时间').parsed;
+    if (index && time < Date.parse(records[index - 1].occurredAt)) throw Error('节点时间不能早于上一节点');
+    if (record.id.endsWith('-start')) {
+      const previous = (stage.waterproofFailures || []).filter(attempt => attempt.start.id === record.id).at(-1);
+      if (previous && time < Date.parse(previous.end.occurredAt)) throw Error('重新注水不能早于本次渗漏记录');
+    }
+    const hours = soakHours[record.id];
+    if (hours && record.outcome === 'passed' && time - Date.parse(records[index - 1].occurredAt) < hours * 3600000) {
+      throw Error(`本次闭水试验时间不得少于 ${hours} 小时`);
+    }
+  }
+}
+
+function waterproofRecord(template, data, who, time) {
+  const occurredAt = dateTimeValue(data.occurredAt, template.timeLabel).value;
+  const note = required(data.note, template.noteLabel);
+  const media = stageEvidenceRequired(data);
+  const record = { id: template.id, name: template.name, occurredAt, note, media, ...onsiteEvidenceCounts(media), by: who, time, revisions: [] };
+  if (soakHours[template.id]) {
+    if (!['passed', 'failed'].includes(data.outcome)) throw Error('请选择本次闭水试验结果');
+    record.outcome = data.outcome;
+  }
+  return record;
+}
+
+function waterproofNodesRequired(stage) {
+  const progress = waterproofProgress(stage);
+  if (progress.completed !== 4) throw Error(`请先完成全部 4 个防水节点记录，当前已完成 ${progress.completed}/4`);
+  const records = stage.waterproofNodes;
+  validateSoakTimes(stage, records);
+  const [firstStart, firstEnd, , secondCoat] = records;
+  const hours = (start, end) => (Date.parse(end.occurredAt) - Date.parse(start.occurredAt)) / 3600000;
+  return { firstStart:firstStart.occurredAt, firstEnd:firstEnd.occurredAt, firstHours:hours(firstStart, firstEnd), firstWaterLevel:firstEnd.note,
+    backfillConfirmed:true, secondWaterproofConfirmed:true, secondCoatAt:secondCoat.occurredAt,
+    secondCoatNote:secondCoat.note, nodeIds:records.map(node=>node.id) };
+}
+export function waterproofReviewReady(stage) {
+  const submission = stage.submission;
+  const records = stage.waterproofNodes || [];
+  if (!submission?.waterproof || !Array.isArray(submission.checks)) return false;
+  const legacy = records.length === 5;
+  try {
+    if (legacy) {
+      const hours = (Date.parse(records[4]?.occurredAt) - Date.parse(records[3]?.occurredAt)) / 3600000;
+      if (!oldWaterproofIds.every((id, index) => records[index]?.id === id) ||
+          records[1].outcome !== 'passed' || records[4].outcome !== 'passed' || !(hours >= 48)) return false;
+      validateSoakTimes(stage, records);
+    } else {
+      waterproofNodesRequired(stage);
+    }
+    const checks = legacy ? stage.waterproofLegacyChecklist : stage.checklist;
+    return Array.isArray(checks) && checks.length === (legacy ? 10 : 9) &&
+      checks.length === submission.checks.length && checks.every((item, index) => item.id === submission.checks[index]) &&
+      records.every((row, index) => row.id === submission.waterproof.nodeIds?.[index] && stageEvidenceReady(row.media || []));
+  } catch {
+    return false;
+  }
+}
+function separateWaterproofDecision(submission, decision) {
+  if (!submission?.by || !decision?.by) return false;
+  return submission.actorId && decision.actorId ? submission.actorId !== decision.actorId : submission.by !== decision.by;
+}
+function waterproofApproved(stage) {
+  const approval = stage.snapshots?.at(-1);
+  return waterproofReviewReady(stage) && separateWaterproofDecision(stage.submission, approval) &&
+    Array.isArray(approval.issues) && !approval.issues.length &&
+    Array.isArray(approval.checks) && approval.checks.length === stage.submission.checks.length &&
+    approval.checks.every((id, index) => id === stage.submission.checks[index]);
+}
+function archiveWaterproof(stage, nodes, submission = null) {
+  if (nodes.length || submission) (stage.waterproofArchive ??= []).push({ nodes, submission });
+}
 function uid(prefix){return prefix+Math.random().toString(36).slice(2,10);}
 
 export function applyAction(state,actor,projectId,action,data={}){
@@ -256,13 +347,62 @@ export function applyAction(state,actor,projectId,action,data={}){
  case 'submitRectification':{requireRole(actor,'worker');const i=find(p.issues,data.id);expect(i,'working');if(i.worker!==actor.worker)throw Error('仅责任师傅可以提交本项整改');const note=required(data.note,'整改说明'),media=mixedEvidenceRequired(data);i.media.push(...media);i.status='review';log(i,'提交整改结果，申请主业主验收：'+note);break;}
  case 'acceptIssue':case 'rejectIssue':{requireRole(actor,'owner');const i=find(p.issues,data.id);expect(i,'review','explanation');const explanation=i.status==='explanation';if(action==='acceptIssue'){i.status=explanation?'acknowledged':'closed';log(i,explanation?'主业主认可无需整改说明，结束反馈。':'主业主验收通过，问题已解决。');}else{i.status='checking';log(i,(explanation?'对说明仍有异议':'整改验收不通过')+'，交管家跟进：'+required(data.note,'原因'));}break;}
  case 'commentIssue':{const i=find(p.issues,data.id);log(i,'留言：'+required(data.note,'留言'));break;}
- case 'requestStageAcceptance':{const s=find(p.stages,data.id);if(s.kind==='final')throw Error('竣工验收由管家直接提交');expect(s,'active','planned','returned');requireRole(actor,'worker');if(member(p,actor).trade!==s.trade)throw Error('请由该工种师傅申请验收');const note=required(data.note,'施工完成说明'),media=stageEvidenceRequired(data),counts=onsiteEvidenceCounts(media),application={time,by:who,note,media,photos:counts.photos,videos:counts.videos,outcome:'pending'};(s.applications??=[]).push(application);s.description=note;s.status='applied';log(s,`施工完成并现场拍摄 ${counts.photos} 张照片，申请管家验收：${note}`);break;}
+ case 'requestStageAcceptance':{const s=find(p.stages,data.id);if(s.kind==='final')throw Error('竣工验收由管家直接提交');expect(s,'active','planned','returned');requireRole(actor,'worker');if(member(p,actor).trade!==s.trade)throw Error('请由该工种师傅申请验收');const note=required(data.note,'施工完成说明'),media=stageEvidenceRequired(data),counts=onsiteEvidenceCounts(media),application={time,by:who,note,media,photos:counts.photos,videos:counts.videos,outcome:'pending'};if(s.kind==='waterproof'&&s.status==='returned'){archiveWaterproof(s,s.waterproofNodes||[],s.submission);s.waterproofNodes=[];s.submission=null;}(s.applications??=[]).push(application);s.description=note;s.status='applied';log(s,`施工完成并现场拍摄 ${counts.photos} 张照片，申请管家验收：${note}`);break;}
  case 'returnStageApplication':{requireRole(actor,'keeper');const s=find(p.stages,data.id);expect(s,'applied');const note=required(data.note,'退回原因和继续施工内容'),application=(s.applications||[]).at(-1);if(application)Object.assign(application,{outcome:'returned',resultNote:note,resultBy:who,resultTime:time});s.status='returned';log(s,'管家现场检查未通过，退回师傅继续施工：'+note);break;}
- case 'submitWaterproofNode':{requireRole(actor,'keeper');const s=find(p.stages,data.id);if(s.kind!=='waterproof')throw Error('这不是防水阶段');expect(s,'active','planned','applied');const records=s.waterproofNodes??=[],template=WATERPROOF_NODE_TEMPLATES[records.length];if(!template)throw Error('5 个防水节点已经全部完成');if(data.nodeId!==template.id)throw Error('请按顺序记录防水节点');const occurredAt=dateTimeValue(data.occurredAt,template.timeLabel).value,note=required(data.note,template.noteLabel),media=stageEvidenceRequired(data),counts=onsiteEvidenceCounts(media),candidate=[...records,{id:template.id,occurredAt}];for(let i=1;i<candidate.length;i++)if(Date.parse(candidate[i].occurredAt)<Date.parse(candidate[i-1].occurredAt))throw Error('节点时间不能早于上一节点');if(template.id==='first-end'&&(Date.parse(occurredAt)-Date.parse(records[0].occurredAt))/3600000<72)throw Error('第一次闭水试验时间不得少于 72 小时');if(template.id==='second-end'&&(Date.parse(occurredAt)-Date.parse(records[3].occurredAt))/3600000<48)throw Error('第二次闭水试验时间不得少于 48 小时');records.push({id:template.id,name:template.name,occurredAt,note,media,photos:counts.photos,videos:counts.videos,by:who,time,revisions:[]});s.waterproofNodes=records;log(s,`完成防水节点 ${records.length}/5“${template.name}”，现场拍摄 ${counts.photos} 张照片。`);break;}
- case 'correctWaterproofNode':{requireRole(actor,'keeper');const s=find(p.stages,data.id);if(s.kind!=='waterproof')throw Error('这不是防水阶段');expect(s,'active','planned','applied');const records=s.waterproofNodes??[],index=records.findIndex(record=>record.id===data.nodeId);if(index<0)throw Error('未找到防水节点记录');const template=WATERPROOF_NODE_TEMPLATES[index],occurredAt=dateTimeValue(data.occurredAt,template.timeLabel).value,note=required(data.note,template.noteLabel),media=stageEvidenceRequired(data),reason=required(data.reason,'更正原因'),candidate=records.map((record,i)=>({...record,occurredAt:i===index?occurredAt:record.occurredAt}));for(let i=1;i<candidate.length;i++)if(Date.parse(candidate[i].occurredAt)<Date.parse(candidate[i-1].occurredAt))throw Error('节点时间必须按施工顺序排列');const byId=new Map(candidate.map(record=>[record.id,record]));if(byId.has('first-start')&&byId.has('first-end')&&(Date.parse(byId.get('first-end').occurredAt)-Date.parse(byId.get('first-start').occurredAt))/3600000<72)throw Error('第一次闭水试验时间不得少于 72 小时');if(byId.has('second-start')&&byId.has('second-end')&&(Date.parse(byId.get('second-end').occurredAt)-Date.parse(byId.get('second-start').occurredAt))/3600000<48)throw Error('第二次闭水试验时间不得少于 48 小时');const record=records[index],counts=onsiteEvidenceCounts(media);record.revisions??=[];record.revisions.push({occurredAt:record.occurredAt,note:record.note,media:record.media,photos:record.photos,videos:record.videos,by:record.by,time:record.time,correctedBy:who,correctedAt:time,reason});Object.assign(record,{occurredAt,note,media,photos:counts.photos,videos:counts.videos,by:who,time});log(s,`更正防水节点“${template.name}”：${reason}；旧记录保留。`);break;}
- case 'submitStage':{const s=find(p.stages,data.id);requireRole(actor,'keeper');if(s.kind==='final')expect(s,'active','planned');else expect(s,'applied');const checks=checklistRequired(s,data.checks),waterproof=s.kind==='waterproof'?waterproofNodesRequired(s):null,media=s.kind==='waterproof'?(s.waterproofNodes||[]).at(-1)?.media||[]:stageEvidenceRequired(data),note=required(data.note,s.kind==='final'?'竣工验收说明':'管家现场验收说明');if(s.kind==='waterproof')stageEvidenceRequired({media});if(s.kind==='final'){const blockers=finalStageBlockers(p);if(blockers.length)throw Error('暂不能提交竣工验收：'+blockers.join('；'));}else{const application=(s.applications||[]).at(-1);if(application)Object.assign(application,{outcome:'submitted',resultBy:who,resultTime:time});}const counts=onsiteEvidenceCounts(media);s.description=note;s.media.push(...media);s.submission={time,by:who,note,checks,waterproof,photos:counts.photos,videos:counts.videos};s.status='review';log(s,s.kind==='waterproof'?`管家完成 ${checks.length} 项检查和全部 5 个防水节点记录，复用第 5 节点 ${counts.photos} 张照片提交主业主验收：${note}`:`管家完成 ${checks.length} 项检查并现场拍摄 ${counts.photos} 张照片，提交主业主验收：${note}`);break;}
+ case 'submitWaterproofNode':
+ case 'restartWaterproofTest':
+ case 'correctWaterproofNode': {
+   requireRole(actor,'keeper');
+   const s = find(p.stages,data.id);
+   if (s.kind !== 'waterproof') throw Error('这不是防水阶段');
+   expect(s,'active','planned','applied');
+   const records = s.waterproofNodes ??= [];
+   const progress = waterproofProgress(s);
+   const index = WATERPROOF_NODE_TEMPLATES.findIndex(node => node.id === data.nodeId);
+   const template = WATERPROOF_NODE_TEMPLATES[index];
+   if (!template) throw Error('未找到防水节点');
+   if (action === 'restartWaterproofTest') {
+     if (!progress.restart || data.nodeId !== progress.restart) throw Error('只有闭水未通过后才能重新注水');
+     const start = records[index - 1], end = records[index];
+     const refill = waterproofRecord(WATERPROOF_NODE_TEMPLATES[index - 1], data, who, time);
+     refill.refill = true;
+     if (Date.parse(refill.occurredAt) < Date.parse(end.occurredAt)) throw Error('重新注水不能早于本次渗漏记录');
+     (s.waterproofFailures ??= []).push({start, end, subsequent: records.slice(index + 1)});
+     records.splice(index - 1, records.length, refill);
+     log(s, `渗漏修复后重新注水，重新计满 ${soakHours[end.id]} 小时：${refill.note}`);
+   } else if (action === 'correctWaterproofNode') {
+     const previous = records[index];
+     if (previous?.id !== template.id) throw Error('未找到防水节点记录');
+     if (previous.outcome === 'failed' || (progress.restart && index === progress.completed - 1)) throw Error('失败试验已保留，请修复后重新注水');
+     const reason = required(data.reason,'更正原因');
+     const record = waterproofRecord(template, data, who, time);
+     if (previous.refill && Date.parse(record.occurredAt) < Date.parse(previous.occurredAt)) {
+       throw Error('不能提前已登记的重新注水时间来缩短复验');
+     }
+     if (previous.refill) record.refill = true;
+     const {revisions = [], ...snapshot} = previous;
+     record.revisions = [...revisions, {...snapshot, correctedBy:who, correctedAt:time, reason}];
+     records[index] = record;
+     log(s, `更正防水节点“${template.name}”：${reason}；旧记录保留。`);
+   } else {
+     if (progress.next !== data.nodeId) throw Error('请按顺序记录防水节点；前次闭水未通过须修复后重新注水');
+     const record = waterproofRecord(template, data, who, time);
+     if (index === 3 && records.length > index) {
+       if (records.slice(index).some(row => Date.parse(record.occurredAt) < Date.parse(row.occurredAt))) {
+         throw Error('补录时间不能早于原后续节点');
+       }
+       archiveWaterproof(s, records.splice(index));
+     }
+     records.push(record);
+     log(s, `记录防水节点“${template.name}”：${records[index].note}`);
+   }
+   validateSoakTimes(s, records);
+   break;
+ }
+
+ case 'submitStage':{const s=find(p.stages,data.id);requireRole(actor,'keeper');if(s.kind==='final')expect(s,'active','planned');else expect(s,'applied');const checks=checklistRequired(s,data.checks),waterproof=s.kind==='waterproof'?waterproofNodesRequired(s):null,media=s.kind==='waterproof'?(s.waterproofNodes||[]).at(-1)?.media||[]:stageEvidenceRequired(data),note=required(data.note,s.kind==='final'?'竣工验收说明':'管家现场验收说明');if(s.kind==='waterproof'){if(data.media?.length)throw Error('送审复用第四节点的现场照片');stageEvidenceRequired({media});}if(s.kind==='final'){const blockers=finalStageBlockers(p);if(blockers.length)throw Error('暂不能提交竣工验收：'+blockers.join('；'));}else{const application=(s.applications||[]).at(-1);if(application)Object.assign(application,{outcome:'submitted',resultBy:who,resultTime:time});}const counts=onsiteEvidenceCounts(media);s.description=note;s.media.push(...media);s.submission={time,by:who,note,checks,waterproof,...(waterproof?{actorId:actorId(actor)}:{}),photos:counts.photos,videos:counts.videos};s.status='review';log(s,s.kind==='waterproof'?`管家完成 ${checks.length} 项检查和全部 4 个防水节点记录，复用第 4 节点 ${counts.photos} 张照片提交主业主验收：${note}`:`管家完成 ${checks.length} 项检查并现场拍摄 ${counts.photos} 张照片，提交主业主验收：${note}`);break;}
  case 'followupStage':{requireRole(actor,'keeper');const s=find(p.stages,data.id);expect(s,'rejected');const note=required(data.note,'处理安排');s.status=s.kind==='final'?'active':'returned';log(s,s.kind==='final'?'管家跟进并完善竣工资料：'+note:'管家根据主业主意见安排师傅继续施工：'+note);break;}
- case 'acceptStage':{requireRole(actor,'owner');const s=find(p.stages,data.id);expect(s,'review');const open=unresolved(p,s.id);if(open.length)throw Error(`本阶段还有 ${open.length} 项问题未处理结束，请逐项确认后再通过阶段验收`);if(s.kind==='final'){const blockers=finalStageBlockers(p);if(blockers.length)throw Error('暂不能通过竣工验收：'+blockers.join('；'));}s.status='passed';s.snapshots.push({time,by:who,issues:[],checks:s.submission?.checks||[],waterproof:s.submission?.waterproof||null});log(s,'全部关联问题已处理结束，主业主确认阶段验收通过。');if(s.kind==='final'){p.status='已完工';p.completedAt=time;log(s,'项目状态已转为“已完工”，原施工与验收记录归档保留。');}break;}
+ case 'acceptStage':{requireRole(actor,'owner');const s=find(p.stages,data.id);expect(s,'review');if(s.kind==='waterproof'&&(!waterproofReviewReady(s)||!separateWaterproofDecision(s.submission,{by:who,actorId:actorId(actor)})))throw Error('防水送审依据或主业主账号不符，请退回核对');const open=unresolved(p,s.id);if(open.length)throw Error(`本阶段还有 ${open.length} 项问题未处理结束，请逐项确认后再通过阶段验收`);if(s.kind==='final'){const blockers=finalStageBlockers(p);if(blockers.length)throw Error('暂不能通过竣工验收：'+blockers.join('；'));}s.status='passed';s.snapshots.push({time,by:who,...(s.kind==='waterproof'?{actorId:actorId(actor)}:{}),issues:[],checks:s.submission?.checks||[],waterproof:s.submission?.waterproof||null});log(s,'全部关联问题已处理结束，主业主确认阶段验收通过。');if(s.kind==='final'){p.status='已完工';p.completedAt=time;log(s,'项目状态已转为“已完工”，原施工与验收记录归档保留。');}break;}
  case 'rejectStage':{requireRole(actor,'owner');const s=find(p.stages,data.id);expect(s,'review');s.status='rejected';log(s,'主业主不通过，交管家跟进：'+required(data.note,'不通过原因'));break;}
  case 'addMaterial':{requireRole(actor,'keeper');const quantity=required(data.quantity,'数量');if(!(Number(quantity)>0))throw Error('数量应大于 0');const media=materialEvidenceRequired(data.media||[]),m={id:uid('m'),name:required(data.name,'材料名称'),brand:required(data.brand,'品牌'),spec:required(data.spec,'型号规格'),quantity,unit:required(data.unit,'单位'),date:dateValue(data.date,'进场日期'),location:required(data.location,'使用位置'),status:'pending',media,history:[event(who,'登记新批次并提交主业主确认',time)]};p.materials.push(m);resultId=m.id;break;}
  case 'acceptMaterial':case 'rejectMaterial':{requireRole(actor,'owner');const m=find(p.materials,data.id);expect(m,'pending');if(action==='acceptMaterial'){materialEvidenceRequired(m.media||[]);m.status='confirmed';log(m,'主业主确认本批材料信息及到货情况。');}else{m.status='problem';log(m,'主业主提出问题，交管家处理：'+required(data.note,'问题说明'));}break;}

@@ -1,0 +1,48 @@
+<view class="page">
+  <view class="title gap">现场照片本机验证</view>
+  <view class="notice gap">本页只在本机核对一次「拍一张测试纸 → 产品压缩与时间水印 → 导出 JPEG」。这是设备检查，不是业务记录：不上传、不保存相册、不写入业务数据，也不改变照片规则。</view>
+
+  <view wx:if="{{!allowed}}" class="card">
+    <view class="subtitle">本机验证不可用</view>
+    <view class="small muted gap">{{gateMessage}}</view>
+  </view>
+
+  <block wx:if="{{allowed}}">
+    <view class="card">
+      <button class="primary" bindtap="capture" disabled="{{busy || shotUsed}}">拍一张测试纸</button>
+      <view class="small muted gap">每次运行只拍一次、只看一次；失败即停止本轮，不重试、不引导重启。页面重建不会重置该限制；限制只保存在本次运行的内存中，小程序进程重启后即失效，不跨进程。</view>
+      <button class="secondary gap" bindtap="preview" disabled="{{!canPreview || previewUsed}}">查看导出照片</button>
+    </view>
+
+    <view wx:if="{{stageLabel}}" class="card">
+      <view class="small muted">当前阶段：{{stageLabel}}</view>
+    </view>
+
+    <view wx:if="{{resultVisible}}" class="card">
+      <view class="subtitle">本机结果（客户端事实）</view>
+      <view class="row gap"><text class="muted">拍摄时间</text><text>{{capturedAt}}</text></view>
+      <view class="row gap"><text class="muted">导出类型</text><text>{{contentType}}</text></view>
+      <view class="row gap"><text class="muted">宽 × 高</text><text>{{width}} × {{height}}</text></view>
+      <view class="row gap"><text class="muted">文件字节</text><text>{{bytes}}</text></view>
+      <view class="row gap"><text class="muted">处理标记</text><text>{{flagsText}}</text></view>
+      <view class="notice gap">以上是本次运行在客户端取得的事实，不是服务端验真。处理标记只表示产品处理链报告已完成对应步骤，不等于水印像素级验证。</view>
+      <view class="small muted">请人工看图核对：“拍摄时间”一行是否清晰可辨，并与手机当前时间一致。</view>
+    </view>
+
+    <view wx:if="{{timeoutUnconfirmed}}" class="card">
+      <view class="subtitle">处理结果未确认</view>
+      <view class="small muted gap">从进入处理起等待满 60 秒仍未见结果，已停止后续动作。该 60 秒由产品处理与导出核对共用，不按阶段重新计时。已启动的产品处理可能仍在系统内继续，本页无法取消或删除其临时文件。</view>
+    </view>
+
+    <view wx:if="{{errorMessage}}" class="card">
+      <view class="subtitle">已停止</view>
+      <view class="row gap"><text class="muted">阶段</text><text>{{errorStage}}</text></view>
+      <view class="row gap"><text class="muted">来源</text><text>{{errorSource}}</text></view>
+      <view wx:if="{{errorCode}}" class="row gap"><text class="muted">编号</text><text>{{errorCode}}</text></view>
+      <view class="small muted gap">{{errorMessage}}</view>
+      <view class="small muted">「产品处理链返回」表示该失败经产品处理链透出，本页不区分设备还是产品内部；「设备返回」表示本页直接调用的平台接口失败。所有提示均已屏蔽路径、链接与凭据特征。</view>
+    </view>
+
+    <view wx:if="{{summary}}" class="notice">{{summary}}</view>
+  </block>
+</view>

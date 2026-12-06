@@ -14,9 +14,106 @@ const dailyData=media=>({text:'完成管路铺设',location:'厨房',media});
 const stageById=(s,id)=>s.projects[0].stages.find(stage=>stage.id===id);
 const stageData=(s,id,media=capturePhotos)=>({id,note:'阶段已按清单完成',media,checks:stageById(s,id).checklist.map(item=>item.id)});
 const stageRequestData=(id,media=capturePhotos)=>({id,note:'施工已经完成，申请管家验收',media});
+
+test('第一次闭水从最近一次重新注水起算 72 小时，两次失败均保留', () => {
+    const id = 'st-waterproof', end = 'first-end', start = 'first-start', hours = 72;
+    let state = act(seed(),{role:'worker',worker:'w6'},'requestStageAcceptance',stageRequestData(id));
+    const stage = () => stageById(state,id);
+    const submit = () => act(state,keeper,'submitStage',stageData(state,id,[]));
+    let serial = 0;
+    function record(nodeId, minute, outcome, action='submitWaterproofNode', role=keeper) {
+      const occurredAt = new Date(Date.UTC(2026,10,1,0,minute)).toISOString();
+      const media = [1,2,3].map(() => capturePhoto(++serial));
+      state = act(state,role,action,{id,nodeId,occurredAt,note:'现场记录',reason:'核实记录',outcome,media});
+    }
+    record(start,0);
+    assert.throws(()=>record(end,60),/请选择/);
+    record(end,60,'failed');
+    const firstFailure = structuredClone(stage().waterproofNodes.at(-1));
+    assert.throws(submit,/全部 4 个防水节点/);
+    assert.throws(()=>record('backfill',61),/按顺序/);
+    assert.throws(()=>record(end,10000,'passed','correctWaterproofNode'),/重新注水/);
+    assert.throws(()=>record(end,59,null,'restartWaterproofTest'),/不能早于/);
+    assert.throws(()=>record(end,120,null,'restartWaterproofTest',owner));
+    record(end,120,null,'restartWaterproofTest');
+    record(end,180,'failed');
+    const secondFailure = structuredClone(stage().waterproofNodes.at(-1));
+    record(end,300,null,'restartWaterproofTest');
+    assert.throws(()=>record(start,181,null,'correctWaterproofNode'),/重新注水时间/);
+    assert.throws(()=>record(end,300+hours*60-1,'passed'),new RegExp(hours+' 小时'));
+    record(end,300+hours*60,'passed');
+    record('backfill',5000); record('second-coat',5100);
+    state = submit();
+    assert.deepEqual(stage().waterproofFailures.map(f=>f.end),[firstFailure,secondFailure]);
+    assert.equal(stage().submission.waterproof.firstHours,hours);
+    assert.deepEqual(stage().media,stage().waterproofNodes[3].media);
+    state = act(state,owner,'acceptStage',{id});
+    assert.equal(stage().status,'passed');
+});
+
+test('旧闭水结束记录缺少结果时，从回填、送审到主业主通过均需重新核实', () => {
+  const id='st-waterproof';
+  let state=act(seed(),{role:'worker',worker:'w6'},'requestStageAcceptance',stageRequestData(id));
+  for (const node of WATERPROOF_NODE_TEMPLATES) {
+    state=act(state,keeper,'submitWaterproofNode',{id,nodeId:node.id,occurredAt:node.defaultTime,note:'现场记录',media:capturePhotos,outcome:'passed'});
+  }
+  const stage=stageById(state,id);
+  delete stage.waterproofNodes[1].outcome;
+  assert.throws(()=>act(state,keeper,'submitStage',stageData(state,id,[])),/全部 4 个防水节点/);
+  stage.status='review';
+  assert.throws(()=>act(state,owner,'acceptStage',{id}),/防水送审依据/);
+  stage.status='applied';
+  state=act(state,keeper,'correctWaterproofNode',{id,nodeId:'first-end',occurredAt:stage.waterproofNodes[1].occurredAt,note:'复核发现渗漏',reason:'核实旧结果',outcome:'failed',media:capturePhotos});
+  state=act(state,keeper,'restartWaterproofTest',{id,nodeId:'first-end',occurredAt:'2026-09-20T09:00',note:'修复并重新注水',media:capturePhotos});
+  const current=stageById(state,id);
+  assert.equal(current.waterproofNodes.length,1);
+  assert.deepEqual(current.waterproofFailures[0].subsequent,stage.waterproofNodes.slice(2));
+  assert.deepEqual(current.waterproofFailures[0].end.revisions[0].media,capturePhotos);
+});
+
+test('防水最终提交复用第 4 节点最新三张，保留更正前照片与师傅原申请', () => {
+  const id = 'st-waterproof';
+  const photos = first => [first, first + 1, first + 2].map(capturePhoto);
+  const workerPhotos = photos(100);
+  let state = act(seed(), { role: 'worker', worker: 'w6' }, 'requestStageAcceptance', stageRequestData(id, workerPhotos));
+  const times = ['2026-11-01T08:00', '2026-11-04T08:00', '2026-11-04T10:00', '2026-11-05T10:00'];
+  for (const [index, node] of WATERPROOF_NODE_TEMPLATES.entries()) {
+    state = act(state, keeper, 'submitWaterproofNode', {
+      id, nodeId: node.id, occurredAt: times[index], outcome: node.id.endsWith('-end') ? 'passed' : undefined, note: node.name, media: photos(10 * index)
+    });
+  }
+  const replacement = photos(50);
+  state = act(state, keeper, 'correctWaterproofNode', {
+    id, nodeId: 'second-coat', occurredAt: times[3], note: '防水层完整',
+    reason: '补充关键部位', media: replacement
+  });
+  const checks = stageById(state, id).checklist.map(check => check.id);
+  state = act(state, keeper, 'submitStage', { id, note: '最终检查完成', checks });
+  const stage = stageById(state, id);
+  assert.equal(stage.status, 'review');
+  assert.deepEqual(stage.media, replacement);
+  assert.deepEqual(stage.waterproofNodes[3].media, replacement);
+  assert.deepEqual(stage.waterproofNodes[3].revisions[0].media, photos(30));
+  for (let i = 0; i < 3; i++) assert.deepEqual(stage.waterproofNodes[i].media, photos(10 * i));
+  assert.deepEqual(stage.applications[0].media, workerPhotos);
+});
 const extraData=(overrides={})=>({name:'厨房新增插座',location:'厨房',stage:'st1',reason:'业主新增需求',content:'增加两个五孔插座并调整线路',materialCost:'200',laborCost:'300',delayDays:'1',media:[capturePhoto(20)],...overrides});
 const addExtra=(s,data=extraData())=>applyAction(s,keeper,'p1','addExtra',data);
-const readyForFinal=()=>{const s=seed(),p=s.projects[0];for(const stage of p.stages)if(stage.id!=='st-final')stage.status='passed';for(const issue of p.issues)issue.status='closed';for(const material of p.materials){material.status='confirmed';material.media=structuredClone(materialEvidence);}return s;};
+const readyForFinal=()=>{
+  const id='st-waterproof';
+  let s=act(seed(),{role:'worker',worker:'w6'},'requestStageAcceptance',stageRequestData(id));
+  for(const node of WATERPROOF_NODE_TEMPLATES){
+    s=act(s,keeper,'submitWaterproofNode',{id,nodeId:node.id,occurredAt:node.defaultTime,note:node.name,
+      media:capturePhotos,outcome:node.id==='first-end'?'passed':undefined});
+  }
+  for(const issue of s.projects[0].issues)issue.status='closed';
+  s=act(s,keeper,'submitStage',stageData(s,id,[]));
+  s=act(s,owner,'acceptStage',{id});
+  const p=s.projects[0];
+  for(const stage of p.stages)if(stage.id!=='st-final')stage.status='passed';
+  for(const material of p.materials){material.status='confirmed';material.media=structuredClone(materialEvidence);}
+  return s;
+};
 
 test('项目按成员隔离，负责人可查看所有项目',()=>{const s=seed();assert.equal(visibleProjects(s,director).length,2);for(const a of [owner,keeper,worker,family,designer]){assert.deepEqual(visibleProjects(s,a).map(p=>p.id),['p1']);assert.throws(()=>act(s,a,'reportIssue',{title:'X',location:'X',description:'X'},'p2'),/权限/);}});
 test('家庭成员、设计师和施工人员不能执行主业主确认',()=>{const s=seed();for(const a of [family,designer,keeper,worker,director])for(const [action,id] of [['acceptIssue','i1'],['acceptStage','st1'],['acceptMaterial','m1']])assert.throws(()=>act(s,a,action,{id}),/身份/);assert.deepEqual(s,seed());});
@@ -70,11 +167,75 @@ test('竣工清单删除空气检测项后显示九项，旧提交和验收历�
 test('旧三阶段数据升级为 11 阶段并保留原编号、影像和历史',()=>{const old=seed();delete old.stageCatalogPolicy;old.projects[0].stages=old.projects[0].stages.filter(s=>['st1','st2','st3'].includes(s.id));old.projects[1].stages=[];stageById(old,'st1').media=[capturePhoto()];stageById(old,'st1').history.push({by:'测试',text:'旧历史',time:'旧时间'});const before=structuredClone(old),result=migrateStageCatalog(old);assert.equal(result.changed,true);assert.equal(result.state.projects[0].stages.filter(s=>s.order<=11).length,11);assert.equal(stageById(result.state,'st1').name,'水电隐蔽工程');assert.deepEqual(stageById(result.state,'st1').media,before.projects[0].stages.find(s=>s.id==='st1').media);assert.ok(stageById(result.state,'st1').history.some(h=>h.text==='旧历史'));assert.deepEqual(result.state.projects[0].issues,before.projects[0].issues);assert.deepEqual(old,before);const again=migrateStageCatalog(result.state);assert.equal(again.changed,false);assert.deepEqual(again.state,result.state);});
 test('旧拆改六项清单升级为五项并保留已有提交和历史',()=>{const old=seed();old.stageCatalogPolicy=1;const demolition=stageById(old,'st-demolition');demolition.checklist=[{id:'st-demolition-c1',text:'旧1'},{id:'st-demolition-c2',text:'旧2'},{id:'st-demolition-c3',text:'旧3'},{id:'st-demolition-c4',text:'旧4'},{id:'st-demolition-c5',text:'旧5'},{id:'st-demolition-c6',text:'旧6'}];demolition.submission={checks:demolition.checklist.map(c=>c.id),by:'旧提交人'};demolition.history.push({by:'测试',text:'旧拆改历史',time:'旧时间'});const before=structuredClone(old),result=migrateStageCatalog(old),updated=stageById(result.state,'st-demolition');assert.equal(result.changed,true);assert.equal(result.state.stageCatalogPolicy,2);assert.deepEqual(updated.checklist.map(c=>c.id),['st-demolition-c1','st-demolition-c2','st-demolition-c4','st-demolition-c5','st-demolition-c6']);assert.deepEqual(updated.submission,before.projects[0].stages[0].submission);assert.deepEqual(updated.history,before.projects[0].stages[0].history);assert.deepEqual(old,before);});
 
-test('防水阶段由管家分五个节点拍照，分别强制第一次闭水 72 小时和第二次闭水 48 小时',()=>{const waterproofWorker={role:'worker',worker:'w6'},base=seed();let s=act(base,waterproofWorker,'requestStageAcceptance',stageRequestData('st-waterproof')),checks=stageById(s,'st-waterproof').checklist.map(c=>c.id),node=(nodeId,occurredAt,note='节点现场情况正常',media=capturePhotos)=>({id:'st-waterproof',nodeId,occurredAt,note,media});assert.throws(()=>act(s,keeper,'submitStage',{id:'st-waterproof',note:'申请主业主验收',checks}),/5 个防水节点/);assert.throws(()=>act(s,keeper,'submitWaterproofNode',node('first-start','2026-09-10T09:00','第一遍防水完成并开始闭水',capturePhotos.slice(0,2))),/3 张照片/);s=act(s,keeper,'submitWaterproofNode',node('first-start','2026-09-10T09:00','第一遍防水完成并开始闭水'));assert.throws(()=>act(s,keeper,'submitWaterproofNode',node('first-end','2026-09-13T08:59','第一次闭水检查完成')),/72 小时/);s=act(s,keeper,'submitWaterproofNode',node('first-end','2026-09-13T09:00','第一次闭水满 72 小时，无渗漏'));s=act(s,keeper,'submitWaterproofNode',node('backfill','2026-09-13T12:00','卫生间回填完成'));s=act(s,keeper,'submitWaterproofNode',node('second-start','2026-09-14T09:00','第二遍防水完成并开始闭水'));assert.throws(()=>act(s,keeper,'submitWaterproofNode',node('second-end','2026-09-16T08:59','第二次闭水检查完成')),/48 小时/);s=act(s,keeper,'submitWaterproofNode',node('second-end','2026-09-16T09:00','第二次闭水满 48 小时，无渗漏'));s=act(s,keeper,'submitStage',{id:'st-waterproof',note:'五个节点和验收清单均已检查',checks});const stage=stageById(s,'st-waterproof'),record=stage.submission.waterproof;assert.equal(stage.status,'review');assert.equal(stage.waterproofNodes.length,5);assert.equal(stage.submission.photos,3);assert.equal(record.firstHours,72);assert.equal(record.secondHours,48);assert.equal(record.backfillConfirmed,true);assert.equal(record.secondWaterproofConfirmed,true);});
+test('防水四节点按顺序取证，第二遍防水完成后直接送审', () => {
+  const id = 'st-waterproof';
+  let state = act(seed(), {role:'worker',worker:'w6'}, 'requestStageAcceptance', stageRequestData(id));
+  const capture = (nodeId, occurredAt, options = {}) => act(state, keeper, 'submitWaterproofNode', {
+    id, nodeId, occurredAt, note:'防水范围及关键部位已核对', media:capturePhotos, ...options
+  });
+  assert.throws(() => act(state, keeper, 'submitStage', stageData(state,id,[])), /4 个防水节点/);
+  assert.throws(() => capture('first-start','2026-09-10T09:00',{media:[...capturePhotos.slice(0,2),captureVideo]}), /3 张照片/);
+  state = capture('first-start','2026-09-10T09:00');
+  assert.throws(() => capture('first-end','2026-09-13T08:59',{outcome:'passed'}), /72 小时/);
+  state = capture('first-end','2026-09-13T10:00',{outcome:'passed'});
+  state = capture('backfill','2026-09-13T12:00');
+  for (const old of ['second-start','second-end']) assert.throws(() => capture(old,'2026-09-14T09:00'), /未找到防水节点/);
+  state = capture('second-coat','2026-09-14T09:00');
+  const data = stageData(state,id,[]);
+  assert.equal(data.checks.length,9);
+  assert.throws(() => act(state,keeper,'submitStage',{...data,checks:data.checks.slice(0,-1)}), /还差 1 项/);
+  state = act(state,keeper,'submitStage',data);
+  const stage = stageById(state,id);
+  assert.equal(stage.status,'review');
+  assert.equal(stage.waterproofNodes.length,4);
+  assert.equal(stage.submission.photos,3);
+  assert.equal(stage.submission.waterproof.firstHours,73);
+  assert.equal(stage.submission.waterproof.secondCoatAt,'2026-09-14T09:00');
+  assert.equal('secondHours' in stage.submission.waterproof,false);
+});
+
+test('网页旧五节点留档，旧待审据实通过或退回，未送审可改走第四节点', () => {
+  const id = 'st-waterproof';
+  const source = readyForFinal();
+  const stage = stageById(source,id);
+  const oldChecks = [...stage.checklist.slice(0,8),
+    {id:'old-check-second-test',text:'原第二次闭水检查'}, stage.checklist.at(-1)];
+  const oldSecond = [
+    {...stage.waterproofNodes[3], id:'second-start',name:'第二遍防水完成＋第二次闭水开始',note:'旧起始水位 5 厘米'},
+    {...stage.waterproofNodes[3], id:'second-end',name:'第二次闭水结束',occurredAt:'2026-09-16T09:00',outcome:'passed',note:'旧结束水位 5 厘米'}
+  ];
+  stage.waterproofNodes.splice(3,1,...oldSecond);
+  stage.checklist = oldChecks;
+  stage.submission.checks = oldChecks.map(item=>item.id);
+  stage.submission.waterproof = {...stage.submission.waterproof,secondHours:48,secondEnd:oldSecond[1].occurredAt,
+    nodeIds:stage.waterproofNodes.map(row=>row.id)};
+  delete stage.submission.actorId;
+  stage.snapshots = [];
+  stage.status = 'review';
+  source.waterproofNodePolicy = 1;
+  const migrated = migrateWaterproofNodePolicy(source).state;
+  assert.deepEqual(stageById(migrated,id).waterproofNodes,stage.waterproofNodes);
+  assert.deepEqual(stageById(migrated,id).waterproofLegacyChecklist,oldChecks);
+  assert.deepEqual(stageById(migrated,id).submission,stage.submission);
+  const passed = act(migrated,owner,'acceptStage',{id});
+  assert.equal(stageById(passed,id).status,'passed');
+  assert.deepEqual(finalStageBlockers(passed.projects[0]),[]);
+  const rejected = act(migrated,owner,'rejectStage',{id,note:'核对管根'});
+  assert.equal(stageById(rejected,id).status,'rejected');
+  assert.deepEqual(stageById(rejected,id).waterproofNodes,stage.waterproofNodes);
+  const failed = structuredClone(migrated);
+  stageById(failed,id).waterproofNodes[4].outcome = 'failed';
+  assert.throws(() => act(failed,owner,'acceptStage',{id}), /防水送审依据/);
+  stageById(failed,id).status = 'applied';
+  const renewed = act(failed,keeper,'submitWaterproofNode',{id,nodeId:'second-coat',occurredAt:'2026-09-17T09:00',
+    note:'新拍第二遍防水',media:capturePhotos});
+  assert.equal(stageById(renewed,id).waterproofNodes.length,4);
+  assert.deepEqual(stageById(renewed,id).waterproofArchive[0].nodes,stageById(failed,id).waterproofNodes.slice(3));
+});
 
 test('防水节点更正须重新现场拍三张照片并保留旧版本',()=>{const waterproofWorker={role:'worker',worker:'w6'};let s=act(seed(),waterproofWorker,'requestStageAcceptance',stageRequestData('st-waterproof'));s=act(s,keeper,'submitWaterproofNode',{id:'st-waterproof',nodeId:'first-start',occurredAt:'2026-09-10T09:00',note:'第一次记录',media:capturePhotos});assert.throws(()=>act(s,keeper,'correctWaterproofNode',{id:'st-waterproof',nodeId:'first-start',occurredAt:'2026-09-10T08:30',note:'更正后的记录',reason:'时间填写错误',media:capturePhotos.slice(0,2)}),/3 张照片/);s=act(s,keeper,'correctWaterproofNode',{id:'st-waterproof',nodeId:'first-start',occurredAt:'2026-09-10T08:30',note:'更正后的记录',reason:'时间填写错误',media:capturePhotos});const record=stageById(s,'st-waterproof').waterproofNodes[0];assert.equal(record.occurredAt,'2026-09-10T08:30');assert.equal(record.revisions.length,1);assert.equal(record.revisions[0].occurredAt,'2026-09-10T09:00');assert.equal(record.revisions[0].reason,'时间填写错误');});
 
-test('旧浏览器数据升级防水节点时保留师傅申请和现场照片',()=>{const old=seed();delete old.waterproofNodePolicy;const stage=stageById(old,'st-waterproof');delete stage.waterproofNodes;stage.status='applied';stage.applications=[{by:'吴师傅',photos:3,media:structuredClone(capturePhotos)}];const before=structuredClone(old),result=migrateWaterproofNodePolicy(old),updated=stageById(result.state,'st-waterproof');assert.equal(result.changed,true);assert.equal(result.state.waterproofNodePolicy,1);assert.deepEqual(updated.waterproofNodes,[]);assert.equal(updated.status,'applied');assert.deepEqual(updated.applications,before.projects[0].stages.find(item=>item.id==='st-waterproof').applications);assert.deepEqual(old,before);assert.equal(migrateWaterproofNodePolicy(result.state).changed,false);assert.equal(WATERPROOF_NODE_TEMPLATES.length,5);});
+test('旧浏览器数据升级防水节点时保留师傅申请和现场照片',()=>{const old=seed();delete old.waterproofNodePolicy;const stage=stageById(old,'st-waterproof');delete stage.waterproofNodes;stage.status='applied';stage.applications=[{by:'吴师傅',photos:3,media:structuredClone(capturePhotos)}];const before=structuredClone(old),result=migrateWaterproofNodePolicy(old),updated=stageById(result.state,'st-waterproof');assert.equal(result.changed,true);assert.equal(result.state.waterproofNodePolicy,2);assert.deepEqual(updated.waterproofNodes,[]);assert.equal(updated.status,'applied');assert.deepEqual(updated.applications,before.projects[0].stages.find(item=>item.id==='st-waterproof').applications);assert.deepEqual(old,before);assert.equal(migrateWaterproofNodePolicy(result.state).changed,false);assert.equal(WATERPROOF_NODE_TEMPLATES.length,4);});
 
 test('阶段照片规则只统计现场拍摄照片，补充视频不计入三张',()=>{assert.equal(stageEvidenceReady(capturePhotos),true);assert.equal(stageEvidenceReady([capturePhoto(),capturePhoto(2),captureVideo]),false);assert.equal(stageEvidenceReady([capturePhoto(),capturePhoto(2),uploadPhoto,captureVideo]),false);});
 

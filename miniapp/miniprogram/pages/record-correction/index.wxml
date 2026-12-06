@@ -1,0 +1,63 @@
+<view class="page">
+  <view wx:if="{{loading}}" class="card">正在读取原记录…</view>
+  <view wx:if="{{error}}" class="card warning">{{error}}</view>
+  <view wx:if="{{notice}}" class="card">{{notice}}</view>
+  <button wx:if="{{!loading}}" class="secondary" disabled="{{busy || capturing}}" bindtap="refresh">重新读取</button>
+  <block wx:if="{{view}}">
+    <view class="card">
+      <view class="subtitle">{{view.record.location}}</view>
+      <view wx:if="{{view.record.kind === 'inspection'}}" class="small muted">管家现场巡检 · {{view.record.scheduleSnapshot.stage}} · {{view.record.scheduleSnapshot.trade}}</view>
+      <view class="small muted gap">{{view.record.authorLabel}} · {{view.record.actorRole}} · {{view.record.publishedAt}}</view>
+      <view class="gap prewrap">{{view.record.note}}</view>
+      <view class="small muted gap">记录 {{view.record.id}} · 当前影像第 {{view.mediaVersion}} 版</view>
+      <view wx:if="{{!view.writable.allowed}}" class="gap warning">{{view.writable.reason}}</view>
+      <view wx:for="{{view.record.media}}" wx:key="id" class="gap evidence">
+        <view>{{item.mediaType === 'image' ? '照片' : '视频'}} {{index + 1}} · {{item.watermarkText}}</view>
+        <button class="secondary" data-scope="current" data-id="{{item.id}}" bindtap="previewMedia">打开影像</button>
+        <button wx:if="{{view.canSubmit && !resume}}" class="secondary" data-id="{{item.id}}" disabled="{{busy || capturing}}" bindtap="chooseOriginal">{{selected.id === item.id ? '已选作更正原件' : '更正这份影像'}}</button>
+      </view>
+    </view>
+    <view wx:if="{{view.pending}}" class="card">
+      <view class="subtitle">待管家确认</view>
+      <view class="prewrap gap">{{view.pending.reason}}</view>
+      <view class="small muted">{{view.pending.submitted.label}} · {{view.pending.submitted.role}} · {{view.pending.submitted.at}}</view>
+      <button class="secondary" data-scope="pendingOld" bindtap="previewMedia">打开待更正原影像</button>
+      <button class="secondary" data-scope="pendingNew" bindtap="previewMedia">打开补拍影像</button>
+      <button wx:if="{{view.canConfirm && !resume}}" class="primary" disabled="{{busy}}" bindtap="confirm">确认更正</button>
+      <view wx:if="{{view.record.kind === 'inspection' && view.writable.allowed && !view.canConfirm}}" class="small muted gap">请从项目的待确认更正入口打开本笔后确认。</view>
+    </view>
+    <view wx:if="{{resume}}" class="card">
+      <view class="small muted">原编号 {{resume}}</view>
+      <view wx:if="{{reason}}" class="gap prewrap">{{reason}}</view>
+      <button wx:if="{{canEnd}}" class="primary" disabled="{{busy}}" bindtap="endRejected">结束旧请求</button>
+      <button wx:elif="{{canRetake}}" class="primary" disabled="{{busy}}" bindtap="retake">重新取证</button>
+      <button wx:else class="primary" disabled="{{busy}}" loading="{{busy}}" bindtap="resume">按原编号继续</button>
+    </view>
+    <view wx:elif="{{view.canSubmit && selected}}" class="card">
+      <view class="subtitle">申请影像更正</view>
+      <view class="small muted gap">原影像 · {{selected.watermarkText}}</view>
+      <textarea class="field gap" placeholder="填写更正原因" value="{{reason}}" maxlength="1000" bindinput="editReason"/>
+      <button class="secondary" disabled="{{busy || capturing}}" bindtap="captureReplacement">{{selected.mediaType === 'image' ? '现场补拍' : '现场重录'}}</button>
+      <button wx:if="{{!cloudMode}}" class="secondary" disabled="{{busy || capturing}}" bindtap="simulateReplacement">生成本机示例影像</button>
+      <view wx:if="{{replacement}}" class="small muted gap">{{replacement.source === 'simulated' ? '已选本机示例影像' : '已补拍'}} · {{replacement.capturedAt}}</view>
+      <image wx:if="{{replacement.path && replacement.type === 'image'}}" class="correction-image" src="{{replacement.path}}" mode="aspectFit"/>
+      <video wx:if="{{replacement.path && replacement.type === 'video'}}" class="correction-video" src="{{replacement.path}}" controls/>
+      <button class="primary" disabled="{{busy || capturing || !replacement || !reason}}" loading="{{busy}}" bindtap="submit">提交更正申请</button>
+    </view>
+    <view wx:if="{{preview}}" class="card">
+      <view class="small muted">{{preview.label}}</view>
+      <video wx:if="{{preview.url && preview.mediaType === 'video'}}" class="correction-video" src="{{preview.url}}" controls/>
+    </view>
+    <view wx:if="{{view.history.length}}" class="card">
+      <view class="subtitle">更正历史</view>
+      <view wx:for="{{view.history}}" wx:key="id" class="gap evidence">
+        <view>第 {{item.baseVersion}} → {{item.appliedVersion}} 版 · 已更正</view>
+        <view class="prewrap gap">{{item.reason}}</view>
+        <view class="small muted">提交 {{item.submitted.label}} · {{item.submitted.role}} · {{item.submitted.at}}</view>
+        <view class="small muted">确认 {{item.confirmed.label}} · {{item.confirmed.role}} · {{item.confirmed.at}}</view>
+        <view class="small muted">{{item.previous.watermarkText}}</view>
+        <button class="secondary" data-scope="history" data-id="{{item.id}}" bindtap="previewMedia">打开已更正影像</button>
+      </view>
+    </view>
+  </block>
+</view>

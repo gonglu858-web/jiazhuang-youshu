@@ -1,9 +1,43 @@
 <view class="page">
+  <view wx:if="{{originalTrialPreview || stageTrialLabel}}" class="card">
+    <view class="subtitle">{{stageTrialLabel ? stageTrialLabel + ' 01 验收' : sameIssuePhotos ? '同题照片验收' : '原始照片试件'}}</view>
+    <view wx:for="{{issueProjects}}" wx:key="id" class="card gap" bindtap="openIssueProject" data-id="{{item.id}}">
+      <view class="project-name">{{item.name}}</view>
+      <view class="small muted">{{stageTrialLabel ? '查看' + stageTrialLabel + '验收进度' : '进入问题列表'}}</view>
+    </view>
+  </view>
+  <view wx:elif="{{stagePreviewClosed}}" class="notice">{{stagePreviewClosed}} 01 验收入口当前关闭。</view>
+  <block wx:else>
   <view class="hero">
     <view class="badge">本地页面试用 · 全部为虚构示例</view>
     <view class="title gap">装修项目</view>
     <view class="muted gap">{{today}} · 先选项目，再查看今天的施工</view>
   </view>
+  <view wx:if="{{pilotAllowed}}" class="card">
+    <view class="subtitle">首个项目试点</view>
+    <button class="secondary" bindtap="openPilot">试点建档与成员准入</button>
+    <view wx:if="{{pilotError}}" class="error">{{pilotError}}</view>
+    <button wx:for="{{pilotProjects}}" wx:key="id" class="secondary" bindtap="openPilot" data-id="{{item.id}}">
+      {{item.name}} · {{item.roleText}}<text wx:if="{{item.tradeText}}"> · {{item.tradeText}}</text>
+    </button>
+  </view>
+  <view wx:if="{{ownerTodoLoading}}" class="notice">正在读取项目待办…</view>
+  <block wx:for="{{ownerTodoGroups}}" wx:for-item="group" wx:key="kind">
+    <view wx:if="{{group.show}}" class="card">
+      <view class="subtitle">{{group.label}}</view>
+      <view wx:if="{{group.failed}}" class="error gap">部分待办读取失败，请重新读取。</view>
+      <button wx:if="{{group.failed}}" class="secondary" bindtap="refreshOwnerHome" disabled="{{ownerTodoLoading}}">重新读取待办</button>
+      <view wx:elif="{{!group.rows.length}}" class="small muted gap">{{group.more ? '本页没有当前待办，可继续查看后续页。' : '暂无待办'}}</view>
+      <button wx:for="{{group.rows}}" wx:key="key" class="secondary"
+        data-kind="{{group.kind}}" data-project-id="{{item.projectId}}" data-id="{{item.id}}"
+        bindtap="openOwnerTodo" disabled="{{ownerTodoLoading}}">
+        {{item.projectName}} · {{item.title}}<text wx:if="{{item.location}}"> · {{item.location}}</text><text wx:if="{{item.date}}"> · {{item.date}}</text><text wx:if="{{item.shortId}}"> · 尾号 {{item.shortId}}</text> · {{item.detail}}
+        <view wx:if="{{item.requirements}}" class="small">{{item.requirements}}</view>
+        <view wx:if="{{item.dueAt}}" class="small">截止 {{item.dueAt}}</view>
+      </button>
+      <button wx:if="{{group.more}}" class="secondary" data-kind="{{group.kind}}" bindtap="moreOwnerIssues" disabled="{{ownerTodoLoading}}">{{group.moreLabel}}</button>
+    </view>
+  </block>
   <view class="notice">云连接测试已通过模拟器与用户手机；以下示例项目资料仅保存在本机，尚未实现微信身份、云端业务保存或跨设备同步。请勿录入真实客户资料。</view>
   <view wx:if="{{testEntryAllowed}}" class="card connection-card">
     <view class="subtitle">开发环境连接测试</view>
@@ -24,18 +58,80 @@
     <view class="small muted gap">{{testEntryMessage}}</view>
   </view>
   <view class="card">
-    <view class="subtitle">试用身份</view>
-    <view class="small muted gap">此选择器仅用于模拟不同账号，正式版由微信身份自动识别。</view>
+    <view class="subtitle">施工安排试点（云端虚构项目）</view>
+    <view class="small muted gap">与本机示例完全分开：试点按微信身份读取云端虚构测试项目，可创建、调整、改派、取消安排并查看历史；不读取也不写入下方本机示例。</view>
+    <button wx:if="{{business.allowed}}" class="primary" bindtap="enterBusiness" loading="{{businessLoading}}" disabled="{{businessLoading}}">{{businessProjects.length ? '重新核对身份' : '进入施工安排试点'}}</button>
+    <view wx:else class="small muted">当前不可用：{{business.reason}}</view>
+    <view wx:if="{{businessError}}" class="error gap">{{businessError}}</view>
+    <view wx:for="{{businessProjects}}" wx:key="id" class="card gap" bindtap="openBusinessProject" data-id="{{item.id}}">
+      <view class="row"><view class="project-name">{{item.name}}</view><view class="badge">{{item.status === 'completed' ? '已完工' : '试点'}}</view></view>
+      <view class="small muted">本人角色：{{item.roles || '成员'}}{{businessUser ? ' · ' + businessUser : ''}}</view>
+    </view>
+  </view>
+  <view class="card">
+    <view class="subtitle">现场记录试点（云端虚构项目）</view>
+    <view class="small muted gap">与本机示例、施工安排试点分开：师傅按本人云端施工安排拍摄并发布，同项目成员可查看记录和私有影像。默认关闭，启用前不会发起任何云端请求。</view>
+    <view wx:if="{{!siteRecord.allowed}}" class="small muted">当前不可用：{{siteRecord.reason}}</view>
+    <block wx:else>
+      <view wx:for="{{siteRecordProjects}}" wx:key="id" class="card gap" bindtap="openSiteRecordProject" data-id="{{item.id}}">
+        <view class="row"><view class="project-name">{{item.name}}</view><view class="badge">现场记录</view></view>
+        <view class="small muted">点击进入后选择「发布今日现场记录」；同项目成员可查看记录与影像。</view>
+        <button class="secondary gap" data-id="{{item.id}}" catchtap="openTodayReport">今日工种上报</button>
+        <view class="small muted">只读查看当天应报、已报、待报工种；不显示记录列表或影像。</view>
+      </view>
+      <view wx:if="{{!siteRecordProjects.length}}" class="small muted">尚未配置允许的虚构测试项目。</view>
+    </block>
+  </view>
+  <view class="card">
+    <view class="subtitle">问题登记与检查确认（文字 MVP）</view>
+    <view class="small muted gap">文字登记 → 管家检查说明 → 需整改由管家派工 → 责任师傅提交当前轮整改 → 当前主业主验收 → 完整历史。当前版本支持师傅单张现场照片提交，当前主业主可在问题详情查看本轮照片并通过或退回。默认关闭，启用前不会发起任何云端请求。</view>
+    <view wx:if="{{!issueEntry.allowed}}" class="small muted">当前不可用：{{issueEntry.reason}}</view>
+    <block wx:else>
+      <view wx:for="{{issueProjects}}" wx:key="id" class="card gap" bindtap="openIssueProject" data-id="{{item.id}}">
+        <view class="row"><view class="project-name">{{item.name}}</view><view class="badge">问题检查</view></view>
+        <view class="small muted">点击进入问题列表与登记；同项目成员按在册角色查看与操作。</view>
+      </view>
+      <view wx:if="{{!issueProjects.length}}" class="small muted">尚未配置允许的虚构测试项目。</view>
+    </block>
+  </view>
+  <view class="notice">以下为本机示例 · 虚构资料，只保存在本机，不联网、不代表真实身份或权限。</view>
+  <view class="card">
+    <view class="subtitle">本机示例账号</view>
+    <view class="small muted gap">此选择器仅用于模拟不同账号，正式版由微信身份自动识别；与上方试点入口互不串用。</view>
     <picker id="demo-account" range="{{accounts}}" range-key="label" value="{{accountIndex}}" bindchange="switchAccount"><view class="field gap">{{account.label || '选择示例账号'}} ▾</view></picker>
   </view>
   <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{materialTasks.length}}" class="card">
+    <view class="subtitle">材料确认</view>
+    <button wx:for="{{materialTasks}}" wx:key="id" class="secondary" data-project-id="{{item.projectId}}" data-id="{{item.id}}" bindtap="openMaterialTasks">{{item.name}} · {{item.projectName}}</button>
+  </view>
+  <view wx:if="{{extraTasks.length}}" class="card">
+    <view class="subtitle">增项待办</view>
+    <button wx:for="{{extraTasks}}" wx:key="id" class="secondary" data-project-id="{{item.projectId}}" data-id="{{item.id}}" bindtap="openExtraTasks">{{item.name}} · {{item.projectName}}</button>
+  </view>
+  <block wx:if="{{issueEntry.allowed && business.allowed}}">
+    <button wx:for="{{businessProjects}}" wx:key="id" wx:if="{{item.canViewExtras}}" class="secondary"
+      data-mode="cloud" data-project-id="{{item.id}}" bindtap="openExtraTasks">{{item.name}} · 增项待办</button>
+  </block>
   <view wx:for="{{projects}}" wx:key="id" class="card">
-    <view class="row"><view class="project-name">{{item.name}}</view><view class="badge">{{item.status}}</view></view>
+    <view class="row"><view class="project-name">{{item.name}}</view><view class="badge">{{item.status === 'completed' ? '已完工' : item.status}}</view></view>
     <view class="small muted gap">{{item.address}} · 本人：{{item.role}}</view><view class="gap">{{item.stage}}</view>
     <view class="metric"><view><view class="metric-number">{{item.activeCount}}</view><view class="small muted">今日施工工种</view></view><view><view class="metric-number">{{item.updatedCount}}</view><view class="small muted">今日已更新工种</view></view></view>
     <button class="primary" data-id="{{item.id}}" bindtap="openProject">进入项目</button>
+    <button wx:if="{{item.stageTask}}" class="secondary" data-id="{{item.id}}" bindtap="openStageTask">{{item.stageTask}}</button>
+    <button wx:if="{{item.masonryTask}}" class="secondary" data-id="{{item.id}}" data-stage="砌墙" bindtap="openStageTask">{{item.masonryTask}}</button>
+    <button wx:if="{{item.utilitiesTask}}" class="secondary" data-id="{{item.id}}" data-stage="水电隐蔽工程" bindtap="openStageTask">{{item.utilitiesTask}}</button>
+    <button wx:if="{{item.waterproofTask}}" class="secondary" data-id="{{item.id}}" data-stage="防水与闭水试验" bindtap="openStageTask">{{item.waterproofTask}}</button>
+    <button wx:if="{{item.tilingTask}}" class="secondary" data-id="{{item.id}}" data-stage="泥瓦铺贴" bindtap="openStageTask">{{item.tilingTask}}</button>
+    <button wx:if="{{item.carpentryTask}}" class="secondary" data-id="{{item.id}}" data-stage="木工施工" bindtap="openStageTask">{{item.carpentryTask}}</button>
+    <button wx:if="{{item.paintingTask}}" class="secondary" data-id="{{item.id}}" data-stage="油漆施工" bindtap="openStageTask">{{item.paintingTask}}</button>
+    <button wx:if="{{item.groutingTask}}" class="secondary" data-id="{{item.id}}" data-stage="美缝" bindtap="openStageTask">{{item.groutingTask}}</button>
+    <button wx:if="{{item.installationTask}}" class="secondary" data-id="{{item.id}}" data-stage="安装与收口" bindtap="openStageTask">{{item.installationTask}}</button>
+    <button wx:if="{{item.cleaningTask}}" class="secondary" data-id="{{item.id}}" data-stage="保洁" bindtap="openStageTask">{{item.cleaningTask}}</button>
+    <button wx:if="{{item.completionTask}}" class="secondary" data-id="{{item.id}}" data-stage="竣工验收与交付" bindtap="openStageTask">{{item.completionTask}}</button>
   </view>
   <view wx:if="{{!projects.length && !error}}" class="card empty">此示例账号没有可访问项目。<view class="small gap">可切换管家、师傅或主业主继续试用。</view></view>
   <view class="small muted">示例日期基于 {{seedDate}} 生成。换天后可重置，重新试用今日安排。</view>
   <button class="link" bindtap="resetDemo">重置本地虚构示例</button>
+  </block>
 </view>

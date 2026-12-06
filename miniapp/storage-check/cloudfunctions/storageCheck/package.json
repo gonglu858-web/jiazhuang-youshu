@@ -1,0 +1,12 @@
+{
+  "name": "storage-check-narrow",
+  "version": "0.2.0",
+  "private": true,
+  "main": "index.js",
+  "dependencies": {
+    "wx-server-sdk": "3.0.1"
+  },
+  "_note": "复用生产 memberAccess 已声明的官方 SDK 版本；本轮不安装依赖、不上传 node_modules、不部署。函数目录自包含 index.js/config.js/policy.js/manifest.js。",
+  "_packageLayout": "cloudfunctions/storageCheck/ 为独立函数包；miniprogram/ 为独立小程序包根（含 app.json、project.config.json、config.js、pages/）。两者不跨根引用；根目录 config.js/policy.js 仅为历史反例兼容层，真实包不引用。",
+  "_unimplemented": "G2 对象同源快照/条件写、G3 正式区固化与服务端写保护缺官方 API 依据，标为未实现/执行阻断；不注入占位执行路线。"
+}

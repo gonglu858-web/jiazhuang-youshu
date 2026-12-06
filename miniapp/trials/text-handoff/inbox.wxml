@@ -1,0 +1,16 @@
+<view class="page">
+  <button wx:if="{{!role}}" disabled="{{busy || error}}" bindtap="enter">虚构测试项目 · 1ce5dd</button>
+  <block wx:if="{{role === '师傅'}}">
+    <view class="card">{{s.title}} · {{s.location}}。{{s.description}}</view>
+    <button wx:if="{{!reported}}" disabled="{{busy || error}}" bindtap="report">登记这条文字问题</button>
+    <view wx:else>文字问题已登记</view>
+  </block>
+  <button wx:if="{{role && !loaded}}" disabled="{{busy || error}}" bindtap="list">{{role === '管家' ? '查看待我跟进' : '查看待我整改'}}</button>
+  <view wx:if="{{loaded}}" class="title">{{role === '管家' ? '待我跟进' : '待我整改'}}</view>
+  <view wx:for="{{tasks}}" wx:key="id" class="card" data-id="{{item.id}}" bindtap="open">
+    <view>{{item.title}}</view><view>位置：{{item.location}}</view>
+    <view wx:if="{{role === '管家'}}">{{item.kind === 'assign' ? '待首次派工' : '待检查'}}</view>
+    <view wx:else>{{item.requirements}} · {{item.dueAt}}</view>
+  </view>
+  <view wx:if="{{error}}">{{error}}</view>
+</view>

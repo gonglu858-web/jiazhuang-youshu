@@ -1,0 +1,61 @@
+<view class="page">
+  <view class="title">师傅手机存储 G1 · 七步原生测试（默认关闭）</view>
+  <view class="notice">{{notice}}</view>
+  <view wx:if="{{!enabled && !diagnostic && !storedView}}" class="muted">默认关闭：不初始化云环境、不读本机试件、零云请求。真实执行须另经批准，由负责人生成普通预览、师傅本人手机扫码。</view>
+  <block wx:if="{{storedView}}">
+    <view class="card">
+      <view class="label">已保存结果只读展示（不执行、不重试、不写台账、零云请求）</view>
+      <view class="readonly">台账分类：{{storedResult ? storedResult.category : '未读取'}}</view>
+      <view class="readonly">保存状态 state：{{storedResult && storedResult.state ? storedResult.state : '未记录'}}</view>
+      <view class="readonly">步骤 step：{{storedResult && storedResult.step ? storedResult.step : '未记录'}}</view>
+      <view class="readonly">累计发送 sends：{{storedResult && storedResult.sends ? storedResult.sends : '未记录'}}</view>
+      <view wx:if="{{storedResult && storedResult.outcome}}" class="readonly">结果类别 kind：{{storedResult.outcome.kind}} · 结果码 code：{{storedResult.outcome.code}}</view>
+      <view wx:if="{{storedResult && storedResult.outcome}}" class="readonly">权限分类：{{storedResult.outcome.permissionClass}} · 文件级状态码：{{storedResult.outcome.statusCode}}</view>
+      <view wx:if="{{storedResult && storedResult.outcome}}" class="readonly">权限标记：{{storedResult.outcome.marker}} · 是否带链接：{{storedResult.outcome.hasURL}} · fileID 是否匹配：{{storedResult.outcome.fileIDMatched}}</view>
+      <view wx:if="{{!storedResult || !storedResult.outcome}}" class="readonly">结果明细：未记录（无已保存分类）</view>
+      <view class="readonly">原始 SDK 异常：{{storedResult ? storedResult.rawError : '未记录'}}（台账未保存正文，无法恢复）</view>
+      <view class="readonly">本机清理结果：{{storedResult ? storedResult.localCleanup : '未记录'}}（台账未保存，无法恢复）</view>
+      <view class="muted">{{storedNotice}}</view>
+    </view>
+    <view class="muted">只读展示原台账既有分类：UNKNOWN／MALFORMED／UNEXPECTED_SUCCESS 照实显示，不改判为权限拒绝；settled 只表示当步历史分类，不代表后续步骤已执行或整套完成。无执行、重试、重置、清除入口。</view>
+  </block>
+  <block wx:if="{{diagnostic}}">
+    <view class="card">
+      <view class="label">本机存在性只读检查（固定路径，单次，零云请求）</view>
+      <view class="readonly">检查路径：{{diagResult ? diagResult.pathLabel : '固定试件（未检查）'}}</view>
+      <button class="primary" disabled="{{diagBusy || diagDone || diagStopped}}" bindtap="onDiagnose">检查固定路径是否可访问（每次会话最多一次）</button>
+      <view class="muted">{{diagNotice}}</view>
+      <view class="muted">只调用一次 accessSync：不读文件内容、不枚举目录、不创建/覆盖/删除、不读写台账、不发起任何云或网络请求。</view>
+    </view>
+    <view wx:if="{{diagResult}}" class="card">
+      <view class="label">受控观察结果（不含原始异常、stack/cause、完整路径、身份或链接）</view>
+      <view class="readonly">结论：{{diagResult.outcome}} / {{diagResult.detail}} · accessSync 次数：{{diagResult.accessCalls}}</view>
+      <view class="readonly">code：有无 {{diagResult.code.present}} · 类型 {{diagResult.code.type}} · 值 {{diagResult.code.value}} · 屏蔽 {{diagResult.code.masked}}</view>
+      <view class="readonly">errCode：有无 {{diagResult.errCode.present}} · 类型 {{diagResult.errCode.type}} · 值 {{diagResult.errCode.value}} · 屏蔽 {{diagResult.errCode.masked}}</view>
+      <view class="readonly">errno：有无 {{diagResult.errno.present}} · 类型 {{diagResult.errno.type}} · 值 {{diagResult.errno.value}} · 屏蔽 {{diagResult.errno.masked}}</view>
+      <view class="readonly">errMsg（来源 errMsg 自身数据属性）：有无 {{diagResult.errMsg.present}} · 类型 {{diagResult.errMsg.type}} · 文本 {{diagResult.errMsg.text}} · 屏蔽 {{diagResult.errMsg.masked}}</view>
+      <view class="readonly">message（来源 message 自身数据属性）：有无 {{diagResult.message.present}} · 类型 {{diagResult.message.type}} · 文本 {{diagResult.message.text}} · 屏蔽 {{diagResult.message.masked}}</view>
+    </view>
+    <view class="muted">正常返回只表示该路径本次可访问，不推断是普通文件或可以删除；抛错不推断文件不存在。结果为观察事实，不构成缺失许可，也不接续上传。无清除、重置、重试入口。</view>
+  </block>
+  <block wx:if="{{enabled}}">
+    <view class="card">
+      <view class="label">当前步骤 {{currentStep}} / {{totalSteps}}：{{stepLabel}}</view>
+      <view class="readonly">实际原生发送次数：{{sends}}</view>
+      <button class="primary" disabled="{{busy || blocked || pendingCheck || stopped || completed}}" bindtap="onStep">人工点击执行当前步骤（每次一步）</button>
+      <view class="muted">每步只点击一次；前一步符合预期才可进入下一步，不自动串发。无清除、重置、重试入口。</view>
+    </view>
+    <view wx:if="{{result}}" class="card">
+      <view class="label">最近一步固定投影（不含身份、路径、fileID、签名链接或原始异常）</view>
+      <view class="readonly">步骤：{{result.step}} · 已发送：{{result.sends}}</view>
+      <view class="readonly">结果码：{{result.code}} · 权限分类：{{result.permissionClass}}</view>
+      <view class="readonly">文件级状态码：{{result.statusCode}} · 权限标记：{{result.marker}}</view>
+      <view class="readonly">fileID 是否匹配：{{result.fileIDMatched}} · 是否带链接：{{result.hasURL}}</view>
+      <view class="readonly">本机试件清理：{{result.localCleanup.attempted}} / {{result.localCleanup.confirmed}}</view>
+    </view>
+    <view wx:if="{{pendingCheck}}" class="notice">本机已有未结算的发送占用：只展示待核对，不再发送。</view>
+    <view wx:if="{{stopped}}" class="notice">已因未知、意外成功或畸形结果停止；不重试、不清除。</view>
+    <view wx:if="{{completed}}" class="notice">七步按预期完成，仍为本地自测；不代表平台或真机验收。</view>
+    <view class="muted">删除与取链逐文件核对结果；网络错误、超时、空链接、本地按钮禁用均不算权限拒绝。本机试件只清理本页创建的准确路径，云端不清理。</view>
+  </block>
+</view>

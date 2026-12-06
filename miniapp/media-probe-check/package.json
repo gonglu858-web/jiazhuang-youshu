@@ -1,0 +1,11 @@
+{
+  "name": "media-probe-check",
+  "version": "0.1.0-draft",
+  "private": true,
+  "description": "现场视频检测最小验证：默认关闭、固定合成样本、薄 Event 入口。本轮仅本地准备，未部署、未安装、未执行二进制。",
+  "main": "index.js",
+  "dependencies": {
+    "wx-server-sdk": "3.0.1"
+  },
+  "comment": "依赖清单：wx-server-sdk@3.0.1（沿用 memberAccess 锁定版本，本轮不安装，不从跨目录 require）；FFprobe 为外部固定发行产物，不是 npm 依赖，需在受控执行页核对摘要/版本/兼容后随包携带；fs/os/path/crypto/child_process 为 Node 运行时内置。无构建脚本、无部署脚本、无定时/网关/HTTP 配置。"
+}
