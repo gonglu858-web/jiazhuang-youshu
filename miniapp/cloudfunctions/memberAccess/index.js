@@ -21,13 +21,24 @@ exports.main = async event => {
     const service = createService(db, {
       storage: createCloudStorageAdapter(cloud),
       envId: runtimeEnv,
+      readArchiveMedia: async ({fileID})=>{
+        if (!runtimeEnv || !fileID.startsWith('cloud://'+runtimeEnv+'.')) throw Error('archive source');
+        return (await cloud.downloadFile({fileID})).fileContent;
+      },
+      sendSubscription: payload => cloud.openapi.subscribeMessage.send(payload),
       ...mediaDeps
     });
-    const result = await service.execute(event || {}, cloud.getWXContext());
+    const context = cloud.getWXContext();
+    if (service.runReminders && !context.OPENID && !context.FROM_OPENID &&
+        event?.Type === 'Timer' && event.TriggerName === 'releaseDailyReminders') {
+      await service.runReminders();
+      return { ok:true };
+    }
+    const result = await service.execute(event || {}, context);
     return { ok: true, ...result };
   } catch (error) {
     if (error instanceof AppError) return { ok: false, code: error.code, message: error.message };
-    console.error('memberAccess failed', error && error.stack ? error.stack : error);
+    console.error('memberAccess failed');
     return { ok: false, code: 'SERVER_ERROR', message: '云端处理失败，请稍后重试。' };
   }
 };

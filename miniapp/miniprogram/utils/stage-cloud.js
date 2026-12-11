@@ -32,7 +32,8 @@ function call(stageName, action, projectId, body, pilotMode = false) {
   return client.call(action.replace('Demolition', prefix(stageName)), projectId, body,
     pilotMode ? pilot.stageProof(projectId, stageName) : undefined);
 }
-const key = (p, user, stageName, pilotMode) => 'stage-acceptance/1/' + (pilotMode ? pilot.stageProof(p, stageName).envId + '/pilot' : client.checkEntry(p).envId) +
+const key = (p, user, stageName, pilotMode) => 'stage-acceptance/1/' +
+  (pilotMode ? pilot.stageProof(p, stageName).envId + (pilot.singleDemolition ? '/pilot-demolition-apply' : '/pilot') : client.checkEntry(p).envId) +
   '/' + p + '/' + user + (stageName && stageName !== '拆改' ? '/' + prefix(stageName).toLowerCase() : '');
 function read(p, user, stageName = '拆改', pilotMode = false) {
   const value = wx.getStorageSync(key(p, user, stageName, pilotMode));
@@ -194,6 +195,12 @@ function freeze(page, operation) {
   if (node && (!page.data.nodeForm || (page.data.nodeForm.hours && !['passed','failed'].includes(page.data.outcome)))) throw new Error('请核对节点并选择闭水结果。');
   if (operation === 'waterCorrect' && !page.data.reason.trim()) throw new Error('请填写节点更正原因。');
   if (evidence && items.filter(i => i.type === 'image').length < 3) throw new Error('请现场拍摄至少 3 张照片。');
+  if (page.data.singleDemolition && (items.length !== 3 || items.some(i => i.type !== 'image'))) {
+    throw new Error('请现场拍摄三张照片。');
+  }
+  if (page.data.singleDemolition && new Set(items.map(trialPhotoDigest)).size !== 3) {
+    throw new Error('请分别拍摄三张不同的现场照片。');
+  }
   if (evidence && items.some(item => (item.stage ?? '拆改') !== page.data.stageName ||
       item.actor !== actor || item.projectId !== page.projectId || item.version !== stage.version)) {
     throw new Error('影像不属于当前账号、阶段或验收版本，请重新拍摄。');
@@ -335,6 +342,7 @@ async function send(row, ensurePage, firstPhotoRecovery = false, resumeOriginalD
     }
     if (item.phase === 'new') {
       const intent = await call(row.stage, 'prepareDemolitionMedia', projectId, { ...binding, clientKey: item.id, declared: item.declared,
+        ...(pilotMode && pilot.singleDemolition ? { photoSlot: i } : {}),
         ...(item.photoSha256 ? { photoSha256: item.photoSha256 } : {}) }, pilotMode);
       if (item.expected && (intent.uploadId !== item.expected.uploadId || intent.cloudPath !== item.expected.cloudPath)) {
         throw new Error('签发的上传地址与本批照片不符，已停止上传。');

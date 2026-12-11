@@ -8,6 +8,7 @@ const { persist } = require('../../utils/media');
 const { time, beijingTimeText } = require('../../utils/date');
 const client = require('../../utils/issue-client');
 const cloud = require('../../utils/stage-cloud');
+const pilot = require('../../utils/pilot-admission');
 const { STAGES } = require('../../utils/seed');
 
 const blank = () => ({ note: '', checked: [], checkedFlags: [], media: [], handover: { items: '', date: '', people: '' },
@@ -97,12 +98,20 @@ Page({
     error: '', notice: '', cleaningTrial: false },
   onLoad(options) {
     this.projectId = options.projectId;
-    const stageName = options.stage ?? '拆改';
+    let stageName = options.stage ?? '拆改';
+    if (typeof stageName === 'string' && stageName.includes('%')) {
+      try {
+        stageName = decodeURIComponent(stageName);
+      } catch {
+        // 保留非法编码，由 refresh 按未知阶段拦截。
+      }
+    }
     const definition = stage.definitions.get(stageName);
     const finalStage = stageName === completion.name;
     const todoVersion = Number(options.todoVersion);
     const pilotMode = options.mode === 'pilot';
-    this.setData({ stageName, finalStage, pilotMode, cloudMode: options.mode === 'cloud' || pilotMode, todoVersion: Number.isSafeInteger(todoVersion) && todoVersion > 0 ? todoVersion : 0,
+    this.setData({ stageName, finalStage, pilotMode, singleDemolition: pilotMode && pilot.singleDemolition,
+      cloudMode: options.mode === 'cloud' || pilotMode, todoVersion: Number.isSafeInteger(todoVersion) && todoVersion > 0 ? todoVersion : 0,
       checks: definition?.checks || [], photoGuide: definition?.photoGuide || '' });
     if (definition && stageName !== '拆改') wx.setNavigationBarTitle?.({ title: finalStage ? stageName : stageName + '阶段验收' });
   },
@@ -205,7 +214,7 @@ Page({
         statusText: stage.statusText(r.status, this.data.stageName), reworkInstruction: reworkInstruction(r.status, r.version, r.history),
         reworkEvidence: enabled && actions.apply && r.trialPlan === undefined ? reworkEvidence(r.version, r.history) : [],
         issues: r.blockers, openCount: r.blockers.length, prerequisites: r.prerequisites || null, completionBlocked: blocked,
-        cloudActions: actions, cloudWritable: r.writable, canStopOwnerReview: r.canStopOwnerReview === true, hasPending: !!pending,
+        cloudActions: actions, submitBlocked: r.submitBlocked || '', cloudWritable: r.writable, canStopOwnerReview: r.canStopOwnerReview === true, hasPending: !!pending,
         canEndRejectedAccept, trialBatchId: trialBatchId || '', cleaningTrial,
         pendingMediaText: pendingMediaText(pending),
         trialMissingNotice: cloud.trialMissingNotice(pending),
@@ -214,7 +223,7 @@ Page({
         trialWindow: r.trialPlan !== undefined, trialPlan: r.trialPlan || null, trialRejectPlan: r.trialRejectPlan || null, trialViewer: r.trialViewer === true,
         stalePending: !!pending && pending.expectedVersion !== r.version,
         awaitingAcceptVersion, waitingWaterDecisionWindow,
-        canDiscard: !!pending && !awaitingAcceptVersion && !waterTrialDecision && !cloud.isThreePersonDraft(pending) &&
+        canDiscard: !this.data.singleDemolition && !!pending && !awaitingAcceptVersion && !waterTrialDecision && !cloud.isThreePersonDraft(pending) &&
           !((waterAccept || cloud.isPilotAccept(pending)) && pending.businessSent) &&
           ((!pending.businessSent && r.trialPlan === undefined) || pending.expectedVersion !== r.version),
         canApply: enabled && actions.apply, canInspect, canArrange: enabled && actions.arrange,
@@ -236,6 +245,7 @@ Page({
     }
   },
   async submitCloud(operation, resume) {
+    if (!resume && operation === 'submit' && this.data.submitBlocked) return this.setData({ error: this.data.submitBlocked });
     if (this.data.busy || this.data.reading || !this.data.cloudWritable || !this.data.stage || this.data.receiptConflict) return;
     const { actor, stage: { version } } = this.data;
     this.setData({ busy: true, error: '', notice: '' });
@@ -350,8 +360,7 @@ Page({
     if (this.data.playing) this.setData({ playing: null });
     try {
       const r = await cloud.call(this.data.stageName, 'getDemolitionMedia', this.projectId, { mediaId: id, expectedActor: actor,
-        ...(this.data.pilotMode || this.data.finalStage || this.data.stageName === waterproof.name || ['木工施工', '油漆施工', '美缝', '安装与收口', '保洁'].includes(this.data.stageName) || (this.data.trialWindow && this.data.stageName === '泥瓦铺贴')
-          ? { historyVersion: entry.version } : {}) }, this.data.pilotMode);
+        historyVersion: entry.version }, this.data.pilotMode);
       if (!this.unloaded && this.viewing === sequence && readSeq === this.readSeq && this.data.actor === actor) {
         if (file.type === 'video') this.setData({ playing: { version: entry.version, mediaId: id, url: r.url } });
         else wx.previewImage({ current: r.url, urls: [r.url] });
@@ -436,7 +445,7 @@ Page({
     const type = e.currentTarget.dataset.type;
     if (!['image', 'video'].includes(type) || (this.data.pilotMode && type !== 'image')) return;
     const { actor, stage: { version }, media } = this.data;
-    if (this.data.trialWindow && (type !== 'image' || media.length >= 3)) {
+    if ((this.data.trialWindow || this.data.singleDemolition) && (type !== 'image' || media.length >= 3)) {
       this.setData({ error: '本次现场核对限拍三张照片。' }); return;
     }
     const action = this.data.canApply ? 'apply' : this.data.nodeForm ? (this.data.correctVersion ? 'waterCorrect' : 'waterNode') : 'submit';

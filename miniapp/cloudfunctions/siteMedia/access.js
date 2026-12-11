@@ -268,28 +268,142 @@ async function readTrialReport(get, projectId, trial, source) {
       issue.originalMedia[0].id === originalReportTrialUploadId(trial))) ? issue : null };
 }
 
+const singleDemolitionDeclared = config => Object.hasOwn(config?.pilotAdmission || {}, 'singleDemolition');
+
 function pilotStageWindow(config) {
   const pilot = config?.pilotAdmission, window = pilot?.stages;
-  return pilot?.enabled === true && /^p_[a-f0-9]{32}$/.test(pilot.projectId) && /^u_[a-f0-9]{40}$/.test(pilot.ownerUserId) &&
+  if (!(pilot?.enabled === true && /^p_[a-f0-9]{32}$/.test(pilot.projectId) && /^u_[a-f0-9]{40}$/.test(pilot.ownerUserId) &&
     window?.enabled === true && typeof window.writeEnabled === 'boolean' && Number.isSafeInteger(window.endsAtMs) &&
-    config.demolitionTrial == null && config.rectificationProjectId == null && config.rectificationTrial == null && config.originalReportTrial == null
-    ? window : null;
+    config.demolitionTrial == null && config.rectificationProjectId == null && config.rectificationTrial == null &&
+    config.originalReportTrial == null)) return null;
+  if (singleDemolitionDeclared(config)) {
+    const scope = pilot.singleDemolition;
+    if (Object.hasOwn(pilot, 'siteRecord') || typeof config.envId !== 'string' || !config.envId ||
+        !scope || !/^s_[A-Za-z0-9_-]{1,98}$/.test(scope.scheduleId) || scope.scheduleVersion !== 1 ||
+        !/^u_[a-f0-9]{40}$/.test(scope.workerUserId) || window.endsAtMs <= 0) return null;
+  }
+  return window;
+}
+
+async function singleDemolitionWorker(project, member, userId, config, get, source) {
+  const scope = config.pilotAdmission.singleDemolition;
+  if (userId !== scope.workerUserId || !member.roles.includes('师傅') || !member.trades.includes('拆改') ||
+      project.pilotFirstScheduleId !== scope.scheduleId) return false;
+  const schedule = await get('schedules', scope.scheduleId, source);
+  return schedule?._id === scope.scheduleId && schedule.projectId === project._id && schedule.status === 'active' &&
+    schedule.stage === '拆改' && schedule.trade === '拆改' && schedule.version === scope.scheduleVersion &&
+    schedule.workerUserId === userId;
+}
+
+const singleDemolitionSlot = slot => Number.isInteger(slot) && slot >= 0 && slot < 3;
+const singleDemolitionUploadId = (projectId, slot) => 'sm_' + hash(JSON.stringify([projectId, 'firstDemolition', slot])).slice(0, 40);
+
+function singleDemolitionAsset(asset, scope) {
+  return !!asset && singleDemolitionSlot(asset.stagePhotoSlot) &&
+    asset._id === singleDemolitionUploadId(asset.projectId, asset.stagePhotoSlot) &&
+    asset.pilotStage === true && asset.mode === 'stageAcceptance' && asset.stage === '拆改' &&
+    asset.stageVersion === 0 && asset.operation === 'apply' && asset.ownerUserId === scope.workerUserId &&
+    asset.scheduleId === scope.scheduleId && asset.scheduleVersion === scope.scheduleVersion &&
+    asset.source === 'camera' && asset.mediaType === 'image';
 }
 const pilotStageName = stage => stage === '拆改' || stage === '砌墙';
+function pilotRecordWindow(config) {
+  const pilot = config?.pilotAdmission, record = pilot?.siteRecord;
+  const dateMs = typeof record?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(record.date)
+    ? Date.parse(record.date + 'T00:00:00Z') : NaN;
+  return pilot?.enabled === true && /^p_[a-f0-9]{32}$/.test(pilot.projectId) && /^u_[a-f0-9]{40}$/.test(pilot.ownerUserId) &&
+    !singleDemolitionDeclared(config) && record?.enabled === true && typeof record.writeEnabled === 'boolean' &&
+    (record.dailyPhotos === undefined || (record.dailyPhotos === true && record.controlledPhotos === true)) &&
+    Number.isFinite(dateMs) && new Date(dateMs).toISOString().slice(0, 10) === record.date &&
+    Number.isSafeInteger(record.endsAtMs) &&
+    config.demolitionTrial == null && config.rectificationProjectId == null && config.rectificationTrial == null && config.originalReportTrial == null
+    ? record : null;
+}
+
+function assertPilotRecordWritable(project, config, now, check) {
+  const window = pilotRecordWindow(config);
+  check(window && config.enabled === true && window.writeEnabled === true && now.getTime() < window.endsAtMs &&
+    project?._id === config.pilotAdmission.projectId && project.scope === 'pilot' && project.ownerUserId === config.pilotAdmission.ownerUserId &&
+    project.status === 'active' && ['scheduleWriteMode', 'siteRecordWriteMode', 'issueWriteMode', 'stageAcceptanceWriteMode']
+      .every(field => project[field] === 'maintenance'), 'SITE_RECORD_NOT_WRITABLE', '拆改开工记录窗口未开放。');
+  check(Number.isSafeInteger(project.scheduleEpoch) && project.scheduleEpoch >= 0 && project.scheduleSchemaVersion === 1 &&
+    (project.siteRecordSchemaVersion === undefined && project.siteRecordEpoch === undefined ||
+      project.siteRecordSchemaVersion === SITE_RECORD_SCHEMA_VERSION && Number.isSafeInteger(project.siteRecordEpoch) && project.siteRecordEpoch >= 0),
+  'SITE_RECORD_NOT_READY', '试点现场记录结构待核实。');
+}
+
+async function pilotRecordAdmission(event, actor, source, { config, now, get, check, projectAccess }) {
+  const { project, member } = await projectAccess(event.projectId, actor, source);
+  const instant = now();
+  assertPilotRecordWritable(project, config, instant, check);
+  check(event.mode === undefined && member.roles.includes('师傅') && member.trades.includes('拆改'),
+    'NO_ACCESS', '仅本项目拆改责任师傅可发布开工记录。');
+  check(typeof event.scheduleId === 'string' && event.scheduleId === project.pilotFirstScheduleId,
+    'NO_ACCESS', '请从本项目的首笔拆改安排进入。');
+  const schedule = await get('schedules', event.scheduleId, source);
+  check(schedule?._id === event.scheduleId && schedule.projectId === event.projectId && schedule.status === 'active' &&
+    schedule.stage === '拆改' && schedule.trade === '拆改' && schedule.workerUserId === actor.user._id &&
+    (event.trade === undefined || event.trade === schedule.trade), 'NO_ACCESS', '施工安排或责任人待核实。');
+  check(schedule.version === event.scheduleVersion, 'VERSION_MISMATCH', '施工安排已调整，请重新进入。');
+  const today = new Date(instant.getTime() + 8 * 3600000).toISOString().slice(0, 10);
+  check(today === config.pilotAdmission.siteRecord.date && today >= schedule.startDate && today <= schedule.endDate &&
+    Array.isArray(schedule.restDays) && !schedule.restDays.includes(today),
+  'SCHEDULE_NOT_ACTIVE_TODAY', '今天不是该安排的开工工作日。');
+  const dailyPhotos = config.pilotAdmission.siteRecord.dailyPhotos === true;
+  if (dailyPhotos && event.requestId !== undefined) {
+    check(event.businessDate === today, 'SCHEDULE_NOT_ACTIVE_TODAY', '原申请不属于服务端今日，请保留原笔核对。');
+  }
+  return { project, member, schedule, scope: { projectId: event.projectId, ownerUserId: actor.user._id,
+    ownerOpenid: actor.user.openid, scheduleId: schedule._id, scheduleVersion: schedule.version, trade: schedule.trade,
+    ...(dailyPhotos ? { businessDate: today } : {}) } };
+}
+
 function pilotStageWritable(project, config, time) {
   const window = pilotStageWindow(config);
-  return !!window?.writeEnabled && time < window.endsAtMs && project.scope === 'pilot' && project.status === 'active' &&
+  return !!window?.writeEnabled && (!singleDemolitionDeclared(config) || config.enabled === true) &&
+    time < window.endsAtMs && project.scope === 'pilot' && project.status === 'active' &&
     project._id === config.pilotAdmission.projectId && project.ownerUserId === config.pilotAdmission.ownerUserId &&
     project.stageAcceptanceWriteMode === 'maintenance' && project.issueWriteMode === 'maintenance' &&
     project.scheduleWriteMode === 'maintenance' && project.siteRecordWriteMode === 'maintenance' &&
     Number.isSafeInteger(project.issueEpoch ?? 0) && (project.issueEpoch ?? 0) >= 0;
 }
 
+// 只由服务端配置决定正式入口。配置残缺、混入专项或项目重号时不回落到测试路径。
+function releaseProjects(config) {
+  const list = config?.release?.projects;
+  if (config?.release?.enabled !== true || !config.envId || !Array.isArray(list) || !list.length ||
+      ['pilotAdmission', 'demolitionTrial', 'rectificationTrial', 'originalReportTrial', 'rectificationProjectId']
+        .some(k => config[k] != null) ||
+      list.some(p => typeof p?.id !== 'string' || typeof p.ownerUserId !== 'string' ||
+        !/^p_[a-f0-9]{32}$/.test(p.id) || !/^u_[a-f0-9]{40}$/.test(p.ownerUserId) ||
+        !['readOnly', 'active', 'pilotHistory'].includes(p.mode)) ||
+      new Set(list.map(p => p.id)).size !== list.length) return [];
+  return list;
+}
+function releaseStorageReady(config) {
+  const platform=config?.platform;
+  return config?.enabled===true && /^ap-[a-z0-9-]+$/.test(config.release?.region || '') &&
+    !!config.bucket && !!config.envId && /^[a-f0-9]{64}$/.test(config.probeBinarySha256 || '') &&
+    platform?.forbidOverwriteVerified===true && platform.rulesVerified===true &&
+    platform.imageParamsVerified===true && platform.tempUrlHostVerified===true &&
+    Array.isArray(platform.tempUrlHostAllowlist) && platform.tempUrlHostAllowlist.length>0 &&
+    platform.tempUrlHostAllowlist.every(h=>typeof h==='string' && /^[a-z0-9.-]+$/i.test(h));
+}
+function releaseMode(config, project) {
+  const entry = releaseProjects(config).find(p => p.id === project?._id);
+  if (!entry || entry.ownerUserId !== project.ownerUserId ||
+      project.scope !== (entry.mode === 'pilotHistory' ? 'pilot' : 'production')) return null;
+  return entry.mode;
+}
 function createMediaAccess({ get, find, check, AppError, now, config }) {
+  const release = Object.hasOwn(config || {}, 'release');
+  const ordinary = project => release ? releaseMode(config, project) === 'active' : project?.scope === 'identity-test';
   const beijingDay = () => new Date(now().getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
   // 身份只由可信 WX 上下文的 OPENID 派生；不新建用户、不改成员、不设管理员。
   async function identity(wxContext) {
+    if (release) check(releaseProjects(config).length && wxContext?.ENV === config.envId,
+      'ENTRY_DISABLED', '正式影像环境未核实。');
     check(wxContext && wxContext.APPID === APPID &&
       typeof wxContext.OPENID === 'string' && wxContext.OPENID.length > 0,
     'IDENTITY_UNAVAILABLE', '无法确认当前小程序微信身份，请重新进入。');
@@ -304,17 +418,22 @@ function createMediaAccess({ get, find, check, AppError, now, config }) {
   async function projectAccess(projectId, actor, source, warranty = false, stage = '') {
     check(typeof projectId === 'string' && projectId.length < 100, 'BAD_INPUT', '项目编号无效。');
     const project = await get('projects', projectId, source);
-    const pilot = project?.scope === 'pilot' && pilotStageName(stage) && pilotStageWindow(config) &&
+    const scopedStage = singleDemolitionDeclared(config);
+    const pilot = project?.scope === 'pilot' && (((scopedStage ? stage === '拆改' : pilotStageName(stage)) && pilotStageWindow(config)) ||
+      (!warranty && stage === '' && pilotRecordWindow(config))) &&
       project._id === config.pilotAdmission.projectId && project.ownerUserId === config.pilotAdmission.ownerUserId;
-    check(project && (project.scope === 'identity-test' || pilot) && project.status === (warranty ? 'completed' : 'active'),
+    check(project && ((!scopedStage && ordinary(project)) || (!release && pilot)) && project.status === (warranty ? 'completed' : 'active'),
       'NO_ACCESS', '无法访问此测试项目。');
     const memberId = `m_${hash(`${projectId}:${actor.user._id}`).slice(0, 40)}`;
     const member = await get('project_members', memberId, source);
     check(member && member.status === 'active', 'NO_ACCESS', '当前微信账号不是该项目成员。');
-    if (pilot) {
+    if (pilot || release) {
       const user = source ? await get('users', actor.user._id, source) : actor.user;
       check(member.projectId === projectId && member.userId === actor.user._id && Array.isArray(member.roles) &&
         (!source || user?.status === 'active' && user.openid === actor.user.openid), 'NO_ACCESS', '当前试点账号资格已变化。');
+      if (scopedStage) check(Array.isArray(member.trades) &&
+        await singleDemolitionWorker(project, member, actor.user._id, config, get, source),
+      'NO_ACCESS', '仅原排工的在册拆改师傅可办理。');
     }
     return { project, member };
   }
@@ -347,6 +466,14 @@ function createMediaAccess({ get, find, check, AppError, now, config }) {
     'MEDIA_INTENT_BINDING_MISMATCH', '照片不属于本试件第一轮及其责任师傅。');
   }
 
+  function assertSingleDemolitionAsset(asset) {
+    const scoped = singleDemolitionDeclared(config);
+    if (scoped || asset.stagePhotoSlot !== undefined) {
+      check(scoped && pilotStageWindow(config) && singleDemolitionAsset(asset, config.pilotAdmission.singleDemolition),
+        'NO_ACCESS', '影像不属于本批首笔拆改申请。');
+    }
+  }
+
   async function assertOriginalReportScope(event, actor, source) {
     const trial = config.originalReportTrial;
     check(trial != null && originalReportTrialConfigValid(config) &&
@@ -373,7 +500,7 @@ function createMediaAccess({ get, find, check, AppError, now, config }) {
 
   // 显式 ready + 认可 schema + 施工安排 ready；缺失/未知一律拒绝。
   function assertSiteRecordWritable(project) {
-    check(project && project.status === 'active' && project.scope === 'identity-test',
+    check(project && project.status === 'active' && ordinary(project),
       'NO_ACCESS', '项目不可用。');
     if (project.siteRecordWriteMode === 'maintenance' || project.siteRecordWriteMode === 'stopped') {
       throw new AppError('SITE_RECORD_NOT_WRITABLE', '现场记录入口已停止写入。');
@@ -394,6 +521,18 @@ function createMediaAccess({ get, find, check, AppError, now, config }) {
   // 管家现场巡检：确认既有巡检意图时不要求师傅安排，只核实管家角色与意图上的阶段／工种；
   // 阶段取值已在上传准备时按已确认清单校验，这里只做字段与归属核对。
   async function assertWriteAdmission(event, actor, source) {
+    if (release) check(releaseStorageReady(config),
+      'MEDIA_PLATFORM_NOT_VERIFIED', '正式存储区域或防覆盖能力未核实。');
+    if (release) check(event.mode == null || event.mode === 'inspection' || event.mode === CORRECTION_MODE ||
+      ['materialBatch', 'rectification', 'issueReport', 'extraWork', 'warrantyReport'].includes(event.mode) ||
+      (event.mode === 'stageAcceptance' && ordinaryStages.has(event.stage)),
+      'ENTRY_DISABLED', '本版未开放该影像业务。');
+    if (singleDemolitionDeclared(config)) check(event.mode === 'stageAcceptance' && event.stage === '拆改' &&
+      event.operation === 'apply' && event.stageVersion === 0,
+    'ENTRY_DISABLED', '本窗只开放首笔拆改师傅申请。');
+    if (pilotRecordWindow(config) && event.projectId === config.pilotAdmission.projectId) {
+      return pilotRecordAdmission(event, actor, source, { config, now, get, check, projectAccess });
+    }
     if (event.mode === CORRECTION_MODE) {
       check(config?.enabled === true && config.demolitionTrial == null && config.rectificationProjectId == null &&
         config.rectificationTrial == null && config.originalReportTrial == null,
@@ -412,6 +551,7 @@ function createMediaAccess({ get, find, check, AppError, now, config }) {
     const { project, member } = await projectAccess(event.projectId, actor, source, warranty,
       event.mode === 'stageAcceptance' ? event.stage : '');
     if (warranty) {
+      if (release) check(project.aftercareWriteMode==='ready','NO_ACCESS','当前售后仅可查看。');
       check(config?.enabled === true && config.demolitionTrial == null && config.rectificationProjectId == null &&
         config.rectificationTrial == null && /^[A-Za-z0-9_-]{1,160}$/.test(event.requestId || '') &&
         Array.isArray(member.roles) && (member.roles.includes('家庭成员') ||
@@ -485,6 +625,17 @@ function createMediaAccess({ get, find, check, AppError, now, config }) {
         evidenceStatus && member?.status === 'active' &&
         (applying ? member.roles.includes('师傅') && member.trades?.includes(stage.trade) : member.roles.includes('管家')),
       'NO_ACCESS', '阶段验收进度或账号资格已变化。');
+      if (singleDemolitionDeclared(config)) {
+        const scope = config.pilotAdmission.singleDemolition;
+        const uploadId = event.uploadId ?? event._id;
+        const asset = await get('media_assets', uploadId, source);
+        const first = await get('media_assets', singleDemolitionUploadId(event.projectId, 0), source);
+        check(singleDemolitionAsset(asset, scope) && singleDemolitionAsset(first, scope) &&
+          asset.projectId === event.projectId && asset.ownerOpenid === actor.user.openid && asset.requestId === event.requestId &&
+          first.projectId === event.projectId && first.ownerOpenid === actor.user.openid && first.requestId === event.requestId &&
+          !asset.recordId && !first.recordId,
+        'NO_ACCESS', '照片不属于当前拆改师傅的原笔。');
+      }
       if (isTilingRecovery(trial)) {
         const uploadId = event.uploadId ?? event._id;
         const index = plan.photos.findIndex(p => p.uploadId === uploadId);
@@ -579,6 +730,7 @@ function createMediaAccess({ get, find, check, AppError, now, config }) {
     check(schedule && schedule.projectId === event.projectId && schedule.status === 'active',
       'NO_ACCESS', '施工安排不存在或已取消。');
     check(schedule.version === event.scheduleVersion, 'VERSION_MISMATCH', '施工安排已调整。');
+    if (release) check(schedule.workerUserId === actor.user._id, 'NO_ACCESS', '仅本次排工责任师傅可报工。');
     check(Array.isArray(member.trades) && member.trades.includes(schedule.trade),
       'WORKER_TRADE_MISMATCH', '本人获授权工种与该安排不一致。');
     const today = beijingDay();
@@ -591,7 +743,7 @@ function createMediaAccess({ get, find, check, AppError, now, config }) {
         scheduleVersion: event.scheduleVersion, trade: schedule.trade } };
   }
 
-  return { identity, projectAccess, assertSiteRecordWritable, assertWriteAdmission, assertTrialAsset,
+  return { identity, projectAccess, assertSiteRecordWritable, assertWriteAdmission, assertTrialAsset, assertSingleDemolitionAsset,
     assertOriginalReportTrialAsset,
     APPID, SITE_RECORD_SCHEMA_VERSION, hash, beijingDay };
 }
@@ -645,7 +797,8 @@ const ordinaryStages = new Map([
   ['水电隐蔽工程', { prefix: 'utilities', trade: '水电' }]
 ]);
 
-module.exports = { pilotStageWindow, pilotStageName, pilotStageWritable,
+module.exports = { releaseProjects, releaseMode, releaseStorageReady, pilotStageWindow, pilotStageName, pilotStageWritable, pilotRecordWindow, assertPilotRecordWritable, pilotRecordAdmission,
+  singleDemolitionDeclared, singleDemolitionWorker, singleDemolitionSlot, singleDemolitionUploadId, singleDemolitionAsset,
   CORRECTION_MODE, correctionAdmission, sameCorrectionScope, correctionIdIsValid, hasRole, recordMediaVersion, correctionRole,
   ordinaryStages, trialStage, ownerDecisionTrial, isTilingRecovery, tilingRecoveryDigests,
   createMediaAccess, APPID, SITE_RECORD_SCHEMA_VERSION, hash,

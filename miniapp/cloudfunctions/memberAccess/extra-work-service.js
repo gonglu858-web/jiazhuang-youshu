@@ -53,9 +53,22 @@ function createExtraWorkService({ get, add, update, transaction, findPage, audit
     return model.roles(member, ctx.project, member.userId).filter(role =>
       role === '家庭成员' && ctx.roles.includes('主业主') || role === '设计师' && ctx.roles.includes('负责人'));
   }
+  // 一次授权意图只对应一个成员关系、一个授权版本和一个操作者。
+  function grantIntent(ctx, member, role) {
+    const revision = member.extraPriceRevision?.[role] ?? 0;
+    check(Number.isSafeInteger(revision) && revision >= 0 && revision < Number.MAX_SAFE_INTEGER &&
+      Number.isSafeInteger(member.version) && member.version >= 0, 'EXTRA_VERSION_CONFLICT', '授权版本待核实。');
+    const allowed = model.hasPriceGrant(member, role);
+    return { revision, allowed, requestId: key('grant', ctx.project._id, ctx.actorId, ctx.member?.version,
+      member.userId, member.version, role, revision, !allowed) };
+  }
+  function samePriceVersion(first, latest) {
+    return ['家庭成员', '设计师'].every(role =>
+      (first.member?.extraPriceRevision?.[role] ?? 0) === (latest.member?.extraPriceRevision?.[role] ?? 0));
+  }
   async function list(event, actor) {
     const ctx = await access(event, actor);
-    const { roles, actorId, priced } = ctx;
+    const { roles, actorId } = ctx;
     const canList = model.managed(roles);
     const row = await rowAt(event);
     const workerOnly = event.workerOnly === true || !canList;
@@ -66,9 +79,13 @@ function createExtraWorkService({ get, add, update, transaction, findPage, audit
     const dispatchable = model.actions(row, roles, actorId, ctx.writable).some(op => model.dispatchOps.includes(op));
     const candidates = dispatchable ? members.filter(member => model.candidate(row, member)) : [];
     const active = await Promise.all(candidates.map(member => get('users', member.userId)));
+    const current = await access(event, actor);
+    check(current.member?.version === ctx.member?.version && current.writable === ctx.writable &&
+      JSON.stringify(current.roles) === JSON.stringify(roles), 'NO_ACCESS', '项目资格已变化，请重新读取。');
+    const priced = current.priced && ctx.priced && samePriceVersion(ctx, current);
     const workers = candidates.filter((_member, i) => active[i]?.status === 'active').map(publicMember);
     const grants = members.flatMap(member => grantRoles(ctx, member).map(role => ({
-      ...publicMember(member), role, allowed: model.hasPriceGrant(member, role)
+      ...publicMember(member), role, ...grantIntent(current, member, role)
     })));
     const summary = value => {
       const { history, ...out } = model.projection(value, roles, actorId, priced, ctx.writable);
@@ -84,12 +101,17 @@ function createExtraWorkService({ get, add, update, transaction, findPage, audit
     const ctx = await access(event, actor);
     if (!ctx.roles.includes('师傅')) return [];
     const rows = await byProject(collections.work, { projectId: event.projectId, workerId: ctx.actorId });
+    const current = await access(event, actor);
+    check(current.member?.version === ctx.member?.version && current.roles.includes('师傅'),
+      'NO_ACCESS', '项目资格已变化，请重新读取。');
     return rows.map(row => model.task(row, ctx.roles, ctx.actorId, event.date)).filter(Boolean);
   }
   async function receipt(event, actor) {
-    await access(event, actor);
+    const first = await access(event, actor);
     check(event.expectedActor === actor.user._id && token(event.requestId), 'NO_ACCESS', '原笔与当前账号不符。');
     const row = await get(collections.receipts, receiptKey(event, actor));
+    const latest = await access(event, actor);
+    check(latest.member?.version === first.member?.version, 'NO_ACCESS', '项目资格已变化，请重新读取。');
     return { projectId: event.projectId, requestId: event.requestId, found: !!row,
       ...(row ? { extraId: row.extraId, version: row.version } : {}) };
   }
@@ -100,13 +122,26 @@ function createExtraWorkService({ get, add, update, transaction, findPage, audit
       const ctx = await access(event, actor, tx);
       const memberId = memberKey(event.projectId, event.userId);
       const member = await get('project_members', memberId, tx);
-      check(ctx.writable && member && grantRoles(ctx, member).includes(event.role), 'NO_ACCESS', '无权为该成员设置增项金额权限。');
-      const before = model.hasPriceGrant(member, event.role);
-      if (before !== event.allowed) {
-        const value = event.allowed ? member.version || 0 : null;
-        await update('project_members', memberId, { extraPriceAccess: setField({ ...member.extraPriceAccess, [event.role]: value }) }, tx);
+      check(ctx.writable && member?.projectId === event.projectId && member.userId === event.userId &&
+        grantRoles(ctx, member).includes(event.role), 'NO_ACCESS', '无权为该成员设置增项金额权限。');
+      const { allowed: before, revision, requestId } = grantIntent(ctx, member, event.role);
+      const last = member.extraPriceLast?.[event.role];
+      const replay = last && last.requestId === event.requestId && last.actor === ctx.actorId &&
+        last.actorVersion === (ctx.member?.version ?? null) && event.expectedRevision === revision - 1 &&
+        last.memberVersion === member.version && last.allowed === event.allowed && before === event.allowed;
+      check(replay || (event.expectedRevision === revision && event.requestId === requestId && before !== event.allowed),
+        'EXTRA_VERSION_CONFLICT', '授权状态已变化，请重新读取后再决定。');
+      if (!replay) {
+        const value = event.allowed ? member.version : null;
+        await update('project_members', memberId, {
+          extraPriceAccess: setField({ ...member.extraPriceAccess, [event.role]: value }),
+          extraPriceRevision: setField({ ...member.extraPriceRevision, [event.role]: revision + 1 }),
+          extraPriceLast: setField({ ...member.extraPriceLast, [event.role]: {
+            requestId, actor: ctx.actorId, actorVersion: ctx.member?.version ?? null,
+            memberVersion: member.version, allowed: event.allowed } })
+        }, tx);
         await audit(tx, actor.user, event.role === '家庭成员' ? '主业主' : '负责人', 'extraWork.priceAccess',
-          event.projectId, event.userId, { allowed: before }, { allowed: event.allowed, role: event.role });
+          event.projectId, event.userId, { allowed: before }, { allowed: event.allowed, role: event.role, revision: revision + 1, requestId });
       }
       return { projectId: event.projectId, userId: event.userId, allowed: event.allowed, role: event.role };
     });
@@ -242,7 +277,8 @@ function createExtraWorkService({ get, add, update, transaction, findPage, audit
     const row = await rowAt(event);
     const round = row?.history.find(item => item.version === event.historyVersion);
     const item = round?.evidence.find(value => value.id === event.evidenceId);
-    const mayRead = auth => model.managed(auth.roles) && (!model.proposalOps.includes(round?.operation) || auth.priced);
+    const mayRead = auth => model.managed(auth.roles) && auth.member?.version === ctx.member?.version &&
+      (!model.proposalOps.includes(round?.operation) || (auth.priced && samePriceVersion(ctx, auth)));
     check(item && mayRead(ctx), 'NO_ACCESS', '该版本影像或依据不可查看。');
     const envelope = { projectId: event.projectId, extraId: row.id, historyVersion: round.version, evidenceId: item.id, kind: item.kind };
     if (item.kind === 'file') {
@@ -275,8 +311,11 @@ function createExtraWorkService({ get, add, update, transaction, findPage, audit
     const ctx = await access(event, actor);
     const regular = event.includeRegular === true
       ? await listSchedules(event.projectId, { date: event.date, cursor: event.cursor, limit: 20 }) : {};
-    return { projectId: event.projectId, projectName: ctx.project.name, date: event.date || '',
-      canList: model.managed(ctx.roles), tasks: await tasks(event, actor), ...regular };
+    const assigned = await tasks(event, actor);
+    const current = await access(event, actor);
+    check(current.member?.version === ctx.member?.version, 'NO_ACCESS', '项目资格已变化，请重新读取。');
+    return { projectId: event.projectId, projectName: current.project.name, date: event.date || '',
+      canList: model.managed(current.roles), tasks: assigned, ...regular };
   }, getExtraReceipt: receipt, setExtraPriceAccess: grant, prepareExtraMedia: prepare,
   putExtraDocument: putDocument, saveExtraWork: save, getExtraEvidence: openEvidence };
 }

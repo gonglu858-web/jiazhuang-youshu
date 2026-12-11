@@ -4,6 +4,11 @@
 
 const proof = require('../config/site-record-proof');
 const { checkEnvGate } = require('./env-gate');
+const { sha256Hex } = require('./sha256-hex');
+
+function photoDigest(path) {
+  return sha256Hex(new Uint8Array(wx.getFileSystemManager().readFileSync(path)));
+}
 
 const NETWORK_CODES = ['TIMEOUT', 'NETWORK', 'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED',
   'ERR_INTERNET_DISCONNECTED', 'REQUEST_FAIL', 'FAIL'];
@@ -145,6 +150,9 @@ function validateSuccess(action, res, projectId, body) {
   if (action === 'prepareSiteMediaUpload') {
     return shortText(res.uploadId) && shortText(res.cloudPath);
   }
+  if (action === 'receiveSiteRecordPhoto') {
+    return res.projectId === projectId && res.uploadId === body.uploadId && shortText(res.fileID);
+  }
   if (action === 'confirmSiteMediaUpload') {
     // 响应白名单不回显 fileID / 正式路径；文件坐标由客户端上传结果持有。
     return res.status === 'confirmed' && shortText(res.uploadId) && shortText(res.attemptId);
@@ -155,6 +163,12 @@ function validateSuccess(action, res, projectId, body) {
   }
   if (action === 'publishSiteRecord') {
     return shortText(res.recordId) && shortText(res.publishedAt);
+  }
+  if (action === 'getSiteRecordReceipt') {
+    return res.readOnly === true && res.recovered === true && res.kind === 'worker' &&
+      res.projectId === projectId && res.requestId === body.requestId &&
+      res.actorUserId === body.expectedActorUserId && res.scheduleVersion === body.scheduleVersion &&
+      shortText(res.recordId) && shortText(res.publishedAt);
   }
   if (action === 'listSiteRecords') {
     return Array.isArray(res.records) && isPlainObject(res.pagination);
@@ -187,6 +201,7 @@ function validateSuccess(action, res, projectId, body) {
 // 媒体固化由独立 siteMedia 窄 Event 函数承担（动作白名单 2 个）；其余现场记录动作
 // 仍走 memberAccess。函数名与 env 由本客户端固定，不接受 event 自报函数或环境。
 const SITE_MEDIA_ACTIONS = Object.freeze(['confirmSiteMediaUpload', 'getSiteMediaUploadResult']);
+const PILOT_READ_ACTIONS = Object.freeze(['listSiteRecords', 'getTodayTradeReport', 'getSiteRecordMediaAccess']);
 function functionOf(action) {
   return SITE_MEDIA_ACTIONS.includes(action) ? 'siteMedia' : 'memberAccess';
 }
@@ -194,12 +209,16 @@ function functionOf(action) {
 async function call(action, projectId, body, testProof) {
   const entry = checkEntry(projectId, testProof);
   if (!entry.allowed) throw errorOf(entry.reason, entry.code, 'entry');
+  if (entry.cfg.pilotRecordReadOnly && !PILOT_READ_ACTIONS.includes(action)) {
+    throw errorOf('日常体验版施工记录仅供回看。', 'PILOT_READ_ONLY', 'entry');
+  }
   let response;
   try {
     response = await wx.cloud.callFunction({
       name: functionOf(action),
       config: { env: entry.envId },
-      data: { action, projectId, ...body }
+      data: { action: entry.cfg.pilotRecord && functionOf(action) === 'memberAccess' ? 'pilot:' + action : action,
+        projectId, ...body }
     });
   } catch (error) {
     const classified = classifyError(error);
@@ -237,7 +256,7 @@ const mediaAccess = (projectId, recordId, mediaId, testProof) =>
   call('getSiteRecordMediaAccess', projectId, { recordId, mediaId }, testProof);
 
 module.exports = {
-  entryState, checkEntry, call, classifyError, classifyBusinessCode, functionOf,
+  entryState, checkEntry, call, classifyError, classifyBusinessCode, functionOf, photoDigest,
   SITE_MEDIA_ACTIONS, FINALIZATION_CODES,
   RECOVERABLE_BUSINESS_CODES, BLOCKING_BUSINESS_CODES,
   getContext, todayReport, prepareUpload, confirmUpload, uploadResult, publish, list, getDetail, mediaAccess

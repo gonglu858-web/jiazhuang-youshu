@@ -33,7 +33,13 @@ Page({
       todoVersion: this.batchId && Number.isSafeInteger(todoVersion) && todoVersion > 0 ? todoVersion : 0 });
   },
   onShow() { this.hidden = false; return this.refresh(); },
-  onHide() { this.hidden = true; this.readSeq++; this.viewSeq++; this.setData({ playing: null }); },
+  onHide() {
+    this.hidden = true;
+    this.readSeq++;
+    this.viewSeq++;
+    if (this.data.cloudMode) this.holdEditor();
+    this.setData({ ...(this.data.cloudMode ? { ...unreadView, ...emptyEditor(), loading: true } : {}), playing: null });
+  },
   onUnload() {
     this.unloaded = true;
     this.onHide();
@@ -46,18 +52,20 @@ Page({
     this.setData({ ...emptyEditor(), ...patch });
     return cloudMode ? cloud.releaseCopies(media) : Promise.resolve();
   },
+  holdEditor() {
+    const { actorUserId, batch, pending, editing, form, note, media, spaces } = this.data;
+    if (actorUserId && editing && !pending) {
+      this.suspendedEditor = { actor: actorUserId, projectId: this.projectId,
+        batchId: batch?.id ?? null, version: batch?.version ?? 0, editor: { editing, form, note, media, spaces } };
+    }
+  },
   async refresh(endingRequestId) {
     const seq = this.readSeq = (this.readSeq || 0) + 1;
     this.viewSeq = (this.viewSeq || 0) + 1;
     const mode = this.data.cloudMode;
     const reading = { loading: true, playing: null, error: '' };
     if (mode) {
-      const { actorUserId, batch, pending, editing, form, note, media, spaces } = this.data;
-      // 未提交内容暂留本页实例，读取核实之前不进入界面数据。
-      if (actorUserId && editing && !pending) {
-        this.suspendedEditor = { actor: actorUserId, projectId: this.projectId,
-          batchId: batch?.id ?? null, version: batch?.version ?? 0, editor: { editing, form, note, media, spaces } };
-      }
+      this.holdEditor();
       Object.assign(reading, unreadView, emptyEditor());
     }
     this.setData(reading);

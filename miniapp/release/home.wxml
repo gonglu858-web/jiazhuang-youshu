@@ -1,0 +1,162 @@
+<view class="page">
+  <view class="row">
+    <view class="title">{{project ? project.name : '我的项目'}}</view>
+    <button wx:if="{{project}}" class="link" bindtap="home">全部项目</button>
+  </view>
+  <view wx:if="{{error}}" class="notice warning">{{error}}</view>
+  <view wx:if="{{loading}}" class="notice">正在核实，请稍候…</view>
+  <block wx:if="{{project}}">
+    <view class="card">
+      <view class="badge" wx:for="{{project.roles}}" wx:key="*this">{{item}}</view>
+      <view wx:if="{{project.readOnly}}" class="badge muted">{{project.aftercare ? '已完工 · 施工资料只读' : '仅查看'}}</view>
+      <button wx:if="{{project.workflows && project.status==='completed'}}" data-page="warranty" bindtap="workflow">售后与保修</button>
+      <block wx:if="{{project.archiveTier}}">
+        <view class="subtitle gap">项目档案 · {{project.archiveTier}}</view>
+        <view wx:if="{{!project.canExport}}" class="muted">档案导出尚未开放，原资料可继续查看。</view>
+        <block wx:else>
+          <button bindtap="exportArchive" disabled="{{loading}}">导出完整档案</button>
+          <view class="small" wx:if="{{archiveNote}}">{{archiveNote}}</view>
+          <button wx:if="{{archiveReady}}" bindtap="shareArchive" disabled="{{loading}}">选择接收人发送档案</button>
+          <block wx:if="{{project.archiveTier==='期满待负责人决定'}}">
+            <view wx:if="{{project.archiveDecision}}" class="muted">{{project.archiveDecision==='retain' ? '已登记继续保留' : '已登记删除申请，资料仍保留'}}</view>
+            <button bindtap="archiveDecision" data-decision="retain">继续保留</button>
+            <button bindtap="archiveDecision" data-decision="requestDeletion">登记删除申请</button>
+          </block>
+        </block>
+      </block>
+      <view class="muted small gap">项目成员 · {{members.length}} 人</view>
+      <view wx:for="{{members}}" wx:key="index">{{item.label}}　{{item.roles}} {{item.trades}}
+        <button class="link" wx:if="{{item.candidate}}" bindtap="memberAction" data-action="requestOwnerChange" data-user="{{item.userId}}" data-label="{{item.label}}">邀请接任主业主</button>
+        <button class="link" wx:if="{{item.removable}}" bindtap="memberAction" data-action="removeMember" data-user="{{item.userId}}" data-label="{{item.label}}">移出本项目</button>
+      </view>
+      <button class="primary" id="offer" wx:if="{{project.offerId}}" bindtap="memberAction" data-action="acceptOwnerChange">接受主业主邀请</button>
+    </view>
+    <view class="card" wx:if="{{project.workflows}}">
+      <view class="subtitle">我的待办</view>
+      <view wx:if="{{taskError}}" class="notice warning">{{taskError}}</view>
+      <view wx:elif="{{!tasks.length}}" class="muted gap">当前没有待办</view>
+      <button wx:for="{{tasks}}" wx:key="key" bindtap="openTask" data-key="{{item.key}}">{{item.title}} {{item.dueAt ? '· 截止 '+item.dueAt : ''}}</button>
+      <view wx:if="{{subscriptions.length}}" class="gap">
+        <view class="muted small">可选微信提醒 · 每次订阅一次，不影响待办</view>
+        <view class="actions"><button wx:for="{{subscriptions}}" wx:key="kind" disabled="{{subscribing}}" data-kind="{{item.kind}}" bindtap="subscribe">{{item.title}}</button></view>
+        <view wx:if="{{reminderNotice}}" class="notice">{{reminderNotice}}</view>
+      </view>
+    </view>
+    <view class="card" wx:if="{{project.workflows}}">
+      <view class="subtitle">项目办理与历史</view>
+      <view class="actions">
+        <button data-page="design" bindtap="workflow">设计图纸与全景</button>
+        <button wx:if="{{project.canListExtras}}" data-page="extras" bindtap="workflow">增项变更</button>
+        <button data-page="issues" bindtap="workflow">问题与整改</button>
+        <button data-page="materials" bindtap="workflow">材料进场与确认</button>
+      </view>
+      <view wx:if="{{project.canReadStage}}" class="gap">
+        <view class="label">阶段验收</view>
+        <view class="actions">
+          <button wx:for="{{stageNames}}" wx:key="*this" data-stage="{{item}}" data-page="stage-acceptance" bindtap="workflow">{{item}}</button>
+        </view>
+      </view>
+    </view>
+    <view class="card">
+      <view class="subtitle">施工安排</view>
+      <button wx:if="{{project.manager}}" data-page="schedule" bindtap="visit">{{project.readOnly ? '核对排工回执' : '新增安排或核对上次提交'}}</button>
+      <view wx:if="{{!schedules.length}}" class="muted gap">暂无施工安排</view>
+      <view wx:for="{{schedules}}" wx:key="id" class="entry">
+        <block wx:if="{{item.extraWork}}">
+          <view>{{item.name}} · {{item.location}}</view>
+          <view>{{item.content}}</view>
+          <view class="muted small">{{item.start}} 至 {{item.end}} · {{item.requirement}}</view>
+          <button data-page="extras" data-worker-only="{{true}}" data-id="{{item.id}}" bindtap="workflow">查看施工任务</button>
+        </block>
+        <block wx:else>
+        <view>{{item.stage}} · {{item.trade}} · {{item.content}} {{item.status === 'cancelled' ? '（已取消）' : ''}}</view>
+        <view class="muted small">{{item.startDate}} 至 {{item.endDate}} · 第 {{item.version}} 版</view>
+        <view class="small">责任人 {{item.workerLabel}} · 预计完成 {{item.expectedDate}} · 休息日 {{item.restDays.length ? item.restDays : '无'}}</view>
+        <button wx:if="{{project.canInvite}}" data-page="schedule" data-id="{{item.id}}" bindtap="visit">查看变更与调整</button>
+        </block>
+      </view>
+      <button wx:if="{{scheduleCursor}}" bindtap="moreSchedules" disabled="{{loading}}">更多安排</button>
+    </view>
+    <view class="card">
+      <view class="subtitle">施工记录</view>
+      <button wx:if="{{project.worker}}" data-page="record" bindtap="visit">{{project.readOnly ? '核对报工回执' : '师傅现场报工'}}</button>
+      <button wx:if="{{project.manager}}" data-page="record" data-inspection="1" bindtap="visit">{{project.readOnly ? '核对巡检回执' : '管家现场巡检'}}</button>
+      <view wx:if="{{report}}" class="gap">
+        <view class="muted small">今日工种 · {{report.date}}（北京时间）</view>
+        <view wx:for="{{report.trades}}" wx:key="trade">{{item.trade}} · {{item.state === 'updated' ? '今日已更新' : '今日待更新'}}</view>
+      </view>
+      <view class="row gap">
+        <picker mode="date" value="{{date}}" bindchange="filter"><view class="field">{{date || '按日期查看'}} ▾</view></picker>
+        <button wx:if="{{date}}" class="link" bindtap="filter">全部日期</button>
+      </view>
+      <view wx:if="{{!records.length}}" class="muted gap">暂无施工记录</view>
+      <view wx:for="{{records}}" wx:key="id" id="report-{{index}}" class="entry">
+        <view>{{item.date}} · {{item.location}}</view>
+        <view class="muted small">{{item.authorLabel}} · {{item.kind === 'inspection' ? '管家巡检' : item.scheduleSnapshot.content}} · {{item.scheduleSnapshot.trade}}</view>
+        <view class="prewrap">{{item.note}}</view>
+        <button class="link" data-page="correction" data-id="{{item.id}}" data-kind="{{item.kind}}" bindtap="visit">{{item.correctionPending ? '查看待确认更正' : '影像更正与历史'}}</button>
+        <view class="actions">
+          <button wx:for="{{item.media}}" wx:for-item="photo" wx:key="id" data-record="{{item.id}}" data-media="{{photo.id}}"
+            data-type="{{photo.mediaType}}" bindtap="preview">{{photo.mediaType === 'video' ? '视频' : '照片'}} {{index+1}}<text wx:if="{{photo.mediaType === 'video'}}"> · {{photo.capturedAt}}</text></button>
+        </view>
+      </view>
+      <button wx:if="{{cursor}}" bindtap="more" disabled="{{loading}}">加载更多</button>
+    </view>
+    <view class="card" wx:if="{{project.canReadStage && !project.workflows}}">
+      <view class="subtitle">拆改验收</view>
+      <view wx:if="{{blocked}}" class="notice warning gap">{{blocked}}</view>
+      <view wx:if="{{!history.length}}" class="muted gap">暂未申请验收</view>
+      <view wx:for="{{history}}" wx:key="version" class="entry">
+        <view>第 {{item.version}} 版 · {{item.role}} · {{actions[item.action] || '验收记录'}}</view>
+        <view class="prewrap">{{item.note}}</view>
+        <view class="actions">
+          <button wx:for="{{item.media}}" wx:for-item="photo" wx:key="id" data-version="{{item.version}}" data-media="{{photo.id}}"
+            data-type="{{photo.type}}" bindtap="preview">{{photo.type === 'video' ? '视频' : '照片'}} {{index+1}}</button>
+        </view>
+      </view>
+    </view>
+    <view class="card" wx:if="{{roles.length}}">
+      <view class="subtitle">邀请成员</view>
+      <picker range="{{roles}}" bindchange="chooseRole"><view class="field gap">{{role || '选择岗位'}} ▾</view></picker>
+      <checkbox-group wx:if="{{role === '师傅'}}" bindchange="chooseTrade" class="gap">
+        <label wx:for="{{trades}}" wx:key="*this"><checkbox value="{{item}}"/>{{item}}　</label>
+      </checkbox-group>
+      <button disabled="{{loading || !role || (role === '师傅' && !trade)}}" bindtap="invite">生成邀请码</button>
+      <view wx:if="{{invite}}" class="notice gap"><text user-select="true">{{invite}}</text>　请只发给本人</view>
+      <form wx:for="{{invitations}}" wx:key="id" class="entry" id="approval-{{index}}" data-id="{{item.id}}" bindsubmit="approve">
+        <view>{{item.applicantLabel}} 申请加入 · {{item.role}} {{item.trades}}</view>
+        <input class="field gap" type="number" name="number" maxlength="10" placeholder="当面核对申请人绑定编号" />
+        <button form-type="submit" disabled="{{loading}}">核准加入</button>
+      </form>
+    </view>
+  </block>
+  <block wx:elif="{{!loading}}">
+    <form wx:for="{{slots}}" wx:key="*this" class="card" data-id="{{item}}" bindsubmit="create">
+      <view class="subtitle">负责人建档</view><view class="small">{{item}}</view>
+      <input name="name" maxlength="60" class="field gap" placeholder="项目名称" />
+      <button form-type="submit">按此编号建档</button>
+    </form>
+    <view wx:if="{{!projects.length && !slots.length && !error}}" class="card">暂未加入项目。请向项目管家索取邀请码，提交后由管家核准。</view>
+    <button wx:for="{{projects}}" wx:key="id" class="project" data-id="{{item.id}}" bindtap="open">
+      <view class="subtitle">{{item.name}}</view><view class="small">{{item.roles}} · 查看项目 ›</view>
+    </button>
+    <view wx:if="{{canBind}}" class="card">
+      <view>申请已提交，请把本人绑定编号直接交给邀请人核对。</view>
+      <button wx:if="{{!number}}" bindtap="bindNumber">获取本人绑定编号</button>
+      <text wx:else user-select="true">{{number}}</text>
+    </view>
+    <form wx:if="{{canJoin}}" bindsubmit="join">
+      <view class="card">
+        <view class="subtitle">加入项目</view>
+        <input name="code" class="field gap" maxlength="18" placeholder="输入本人收到的邀请码" />
+        <button class="primary" form-type="submit">提交加入申请</button>
+      </view>
+    </form>
+  </block>
+  <view wx:if="{{!project}}" class="card">
+    <view class="subtitle">资料与隐私</view>
+    <view class="muted small gap">使用当前微信身份核实项目岗位。项目名称、施工位置和现场影像供获授权的项目成员查看。拍摄、选文件时按需申请权限，拒绝后仍可查阅已有资料。订阅提醒自愿开启。</view>
+    <button bindtap="privacy" class="link">查看隐私保护指引</button>
+  </view>
+  <button bindtap="refresh" disabled="{{loading}}">重新读取</button>
+</view>

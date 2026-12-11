@@ -64,6 +64,7 @@ async function exportProjectArchive({ authorize, db, get, add, nextId, at, check
   const filename = segment(project.name) + '+' + date + '.zip';
   const table = Object.fromEntries(Object.entries(sheets).map(([name, headers]) => [name, [headers]]));
   const files = [];
+  const writer = runtime.writer?.({projectId,actorUserId:actor.user._id,archiveId:id,exportedAt,add,authorize});
   let bytes = 0;
 
   async function scan(name, category) {
@@ -93,8 +94,13 @@ async function exportProjectArchive({ authorize, db, get, add, nextId, at, check
     fileCheck(Buffer.isBuffer(buffer) && buffer.length > 0 &&
       (expected == null || expected === buffer.length) && (!digest || hash(buffer) === digest), path);
     bytes += buffer.length;
-    check(bytes <= LIMIT, 'ARCHIVE_TOO_LARGE', '本地档案附件超过 48 MB，未生成档案。');
-    files.push({ path, base64: buffer.toString('base64') });
+    if (writer) {
+      await writer.file(path,buffer);
+      files.push({path});
+    } else {
+      check(bytes <= LIMIT, 'ARCHIVE_TOO_LARGE', '本地档案附件超过 48 MB，未生成档案。');
+      files.push({ path, base64: buffer.toString('base64') });
+    }
     table.影像索引.push([binding, fileId, type, capturedAt || '', path, buffer.length, hash(buffer)]);
     return path;
   }
@@ -293,6 +299,20 @@ async function exportProjectArchive({ authorize, db, get, add, nextId, at, check
         })]);
     }
   }
+  if (writer) {
+    table.售后 = [['报修编号','版本','标题','位置','状态','说明','账号','角色','时间','附件']];
+    for (const row of await scan('warranty_records','售后')) {
+      check(row.version>0 && Array.isArray(row.history) && row.history.length===row.version &&
+        row.history.every((r,i)=>r.version===i+1 && Array.isArray(r.media)),
+        'ARCHIVE_SOURCE_UNAVAILABLE','售后记录缺少历史版本。');
+      for (const rev of row.history) {
+        const path='售后/'+segment(row._id)+'/第'+rev.version+'版';
+        const refs=await media(rev.media,path,row._id,a=>a.boundVersion===rev.version);
+        table.售后.push([row._id,rev.version,row.form.title,row.form.location,status(rev.status),rev.note,
+          rev.actorUserId,rev.role,rev.at,refs]);
+      }
+    }
+  }
   for (const row of audits) table.操作时间.push(['业务审计', row._id, row.action, ...operator(row),
     JSON.stringify({ subject: row.subjectUserId, before: row.before, after: row.after })]);
 
@@ -304,6 +324,18 @@ async function exportProjectArchive({ authorize, db, get, add, nextId, at, check
     ['阶段验收结果', [...stageResults.values()].map(row => [row.stage, '第' + row.version + '版', status(row.status), row.note || ''].join(' / '))]
   ];
   const expectedNames = ['项目总报告.pdf', '项目明细.xlsx', '全景链接清单.txt', ...files.map(file => file.path)];
+  if (writer) {
+    const out=await writer.finish({project:{id:projectId,name:project.name,completedAt:project.completedAt,exportedAt},
+      table,summary,panorama});
+    const seen=new Set(out.names);
+    check(seen.size===expectedNames.length && expectedNames.every(name=>seen.has(name)),
+      'ARCHIVE_BUILD_FAILED','档案文件不全，请重试。');
+    await authorize();
+    const manifest={projectId,actorUserId:actor.user._id,archiveId:id,filename,bytes:out.bytes,
+      sha256:out.sha256,parts:out.parts,expiresAt:out.expiresAt};
+    await add('project_archive_exports',{_id:id,...manifest,actorRole:'负责人',exportedAt,fileCount:files.length});
+    return manifest;
+  }
   let archive, names;
   try {
     archive = await runtime.build({ project: { id: projectId, name: project.name, status: status(project.status),

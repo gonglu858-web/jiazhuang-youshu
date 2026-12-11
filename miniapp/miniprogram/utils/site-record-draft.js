@@ -11,6 +11,7 @@
 // 写盘失败一律返回 false / 抛错，调用方必须停止下一发送；未知结果不提供清槽换号捷径。
 
 const { validDeclaredMedia } = require('./site-media');
+const { validDay } = require('./date');
 
 const KEY = 'site.record.draft.v1';
 const SCHEMA = 'site-record-draft/2';
@@ -27,6 +28,7 @@ const FINISH_TIME_SOURCE = 'device-clock';
 // 因此提交开始时不需要额外一次写盘，也不会改变原有写盘顺序。
 const RUNTIME_KEY = 'site.record.draft.runtime.v1';
 const RUNTIME_SCHEMA = 'site-record-runtime/3';
+const LEGACY = { draft: KEY, archive: ARCHIVE_KEY, runtime: RUNTIME_KEY };
 // 本 JS 实例标识：只作「这条占位是哪个实例写下的」诊断标记，参与日志/排查，
 // 不参与任何放行判断——换实例、缺字段、时间前进都不能证明在途请求已结束（R1-d）。
 const SESSION = `ss-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -98,6 +100,7 @@ function progressRegressed(oldUploads, nextUploads) {
 // 原发布负载：发送 publish 之前冻结，恢复只按它重试，不重拼当前页面值。
 function validPublishPayload(payload) {
   if (!isPlainObject(payload)) return false;
+  if (payload.businessDate !== undefined && !validDay(payload.businessDate)) return false;
   // 巡检负载用类别＋阶段＋工种绑定对象；师傅记录沿用安排与版本。
   const binding = payload.mode === 'inspection'
     ? shortText(payload.stage, 40) && shortText(payload.trade, 20)
@@ -111,6 +114,7 @@ function validPublishPayload(payload) {
 }
 function validDraft(value) {
   if (!isPlainObject(value) || value.schema !== SCHEMA) return false;
+  if (value.businessDate !== undefined && !validDay(value.businessDate)) return false;
   if (!shortText(value.envId, 100) || !shortText(value.userId, 100) ||
       !shortText(value.projectId, 100) || !shortText(value.requestId, 160)) return false;
   // 巡检草稿用 mode＋stage＋trade 绑定对象（没有师傅安排）；缺任一字段即视为不完整。
@@ -133,7 +137,7 @@ function validDraft(value) {
   // 发布已发送未决必须有原负载；反之一旦有负载就必须标记为已发送。
   if (value.state === 'unknown' || value.publishSent === true) {
     if (value.publishSent !== true || !validPublishPayload(value.publishPayload)) return false;
-    if (value.publishPayload.requestId !== value.requestId) return false;
+    if (value.publishPayload.requestId !== value.requestId || value.publishPayload.businessDate !== value.businessDate) return false;
     if (inspection) {
       if (value.publishPayload.mode !== 'inspection' ||
           value.publishPayload.stage !== value.stage || value.publishPayload.trade !== value.trade) return false;
@@ -143,9 +147,9 @@ function validDraft(value) {
   return true;
 }
 
-function read() {
+function readSlot(slot) {
   let raw;
-  try { raw = api().getStorageSync(KEY); }
+  try { raw = api().getStorageSync(slot.draft); }
   catch (error) { return { state: 'corrupt', reason: '本机现场记录草稿无法读取，已停止。' }; }
   if (raw === undefined || raw === null || raw === '') return { state: 'none' };
   let value = raw;
@@ -153,8 +157,40 @@ function read() {
     try { value = JSON.parse(raw); }
     catch (error) { return { state: 'corrupt', reason: '本机现场记录草稿格式异常，已停止。' }; }
   }
-  if (!validDraft(value)) return { state: 'corrupt', reason: '本机现场记录草稿内容异常，已停止。' };
+  if (!validDraft(value) || (slot.scope && !matches(value, slot.scope))) {
+    return { state: 'corrupt', reason: '本机现场记录草稿内容异常，已停止。' };
+  }
   return { state: 'ok', record: value };
+}
+
+// 保留旧槽和已有快照。已有独立槽沿用自己的键；旧槽由草稿或待核对标记占用时，
+// 其他作用域另开独立槽，新写和回调均不搬迁或改写旧笔。
+function slotFor(scope) {
+  if (!scope) return LEGACY;
+  const suffix = ':' + JSON.stringify([scope.envId, scope.userId, scope.projectId]);
+  const slot = { draft: KEY + suffix, archive: ARCHIVE_KEY + suffix, runtime: RUNTIME_KEY + suffix, scope };
+  const storage = api();
+  if ([slot.draft, slot.runtime, slot.archive].some(key => {
+    const raw = storage.getStorageSync(key);
+    return raw !== undefined && raw !== null && raw !== '';
+  })) return slot;
+  const legacy = readSlot(LEGACY);
+  if (legacy.state === 'corrupt') throw occupied(legacy.reason, 'DRAFT_CORRUPT');
+  if (legacy.state === 'ok' && matches(legacy.record, scope)) return LEGACY;
+  const runtime = readRuntime(LEGACY);
+  if (runtime.state !== 'ok') throw occupied('本机发送协调记录无法读取，已停止。', 'DRAFT_RUNTIME_CORRUPT');
+  const { release, guard } = runtime.value;
+  if (matches(release, scope) || matches(guard, scope)) return LEGACY;
+  return legacy.state === 'ok' || release || guard ? slot : LEGACY;
+}
+
+function read(scope) {
+  try {
+    const stored = readSlot(slotFor(scope));
+    return scope && stored.state === 'ok' && !matches(stored.record, scope) ? { state: 'none' } : stored;
+  } catch (error) {
+    return { state: 'corrupt', reason: error.message };
+  }
 }
 
 // ===== 本机运行期协调（解除阶段 / 整表写入前的核验依据） =====
@@ -162,9 +198,9 @@ function read() {
 //        guard: null | {envId,userId,projectId,adding,at,entries} }
 // guard.entries 是「覆盖整表之前」的完整旧表副本：写前落盘，恢复时据此重新完整核对。
 // 读取失败或结构不合规一律 corrupt：无法证明状态时一律停手。
-function readRuntime() {
+function readRuntime(slot = LEGACY) {
   let raw;
-  try { raw = api().getStorageSync(RUNTIME_KEY); }
+  try { raw = api().getStorageSync(slot.runtime); }
   catch (error) { return { state: 'corrupt' }; }
   const empty = { schema: RUNTIME_SCHEMA, release: null, guard: null };
   if (raw === undefined || raw === null || raw === '') return { state: 'ok', value: empty };
@@ -179,18 +215,19 @@ function readRuntime() {
     if (!isPlainObject(release) || !shortText(release.requestId, 160) || !shortText(release.envId, 100) ||
         !shortText(release.userId, 100) || !shortText(release.projectId, 100) ||
         !Number.isFinite(release.at) || (release.phase !== RELEASE_PHASES.REMOVING &&
-        release.phase !== RELEASE_PHASES.RELEASED)) return { state: 'corrupt' };
+        release.phase !== RELEASE_PHASES.RELEASED) || (slot.scope && !matches(release, slot.scope))) return { state: 'corrupt' };
   }
   const guard = value.guard === undefined ? null : value.guard;
   if (guard !== null) {
     if (!isPlainObject(guard) || !shortText(guard.envId, 100) || !shortText(guard.userId, 100) ||
         !shortText(guard.projectId, 100) || !shortText(guard.adding, 160) ||
-        !Number.isFinite(guard.at) || !isPlainObject(guard.entries)) return { state: 'corrupt' };
+        !Number.isFinite(guard.at) || !isPlainObject(guard.entries) ||
+        (slot.scope && !matches(guard, slot.scope))) return { state: 'corrupt' };
   }
   return { state: 'ok', value: { schema: RUNTIME_SCHEMA, release, guard } };
 }
-function writeRuntime(value) {
-  try { api().setStorageSync(RUNTIME_KEY, JSON.stringify(value)); return true; }
+function writeRuntime(value, slot) {
+  try { api().setStorageSync(slot.runtime, JSON.stringify(value)); return true; }
   catch (error) { return false; }
 }
 // 写入后按「完整预期内容」回读核对，不能只比某几个字段。
@@ -202,20 +239,22 @@ function runtimeMatches(expected, actual) {
 // R2-f：持久值 RELEASED 可能是在本机读不回来的情况下写下的（甚至回退也失败），
 // 因此它只能算「写入完成候选」。只有本实例真正走完「快照 + 槽 + 回读」全部核对，
 // 才把该标记记为已确认；进程重建后这份事实不存在，一律回到「须用户主动核对」。
-let CONFIRMED_RELEASE = null;
+const CONFIRMED_RELEASES = new Set();
 function releaseKey(marker) {
-  return [marker.envId, marker.userId, marker.projectId, marker.requestId].join('\u0000');
+  return JSON.stringify([marker.envId, marker.userId, marker.projectId, marker.requestId]);
 }
 function isConfirmed(marker) {
-  return !!CONFIRMED_RELEASE && !!marker && CONFIRMED_RELEASE.key === releaseKey(marker);
+  return !!marker && CONFIRMED_RELEASES.has(releaseKey(marker));
 }
-function confirmRelease(marker) { CONFIRMED_RELEASE = { key: releaseKey(marker) }; }
+function confirmRelease(marker) { CONFIRMED_RELEASES.add(releaseKey(marker)); }
 // 清掉解除标记（保留 guard），并按完整预期内容回读；清除不清除得掉都如实返回。
-function clearRelease(current) {
+function clearRelease(current, slot) {
   const next = { schema: RUNTIME_SCHEMA, release: null, guard: current.guard || null };
-  if (!writeRuntime(next)) return false;
-  const back = readRuntime();
-  return back.state === 'ok' && runtimeMatches(next, back.value);
+  if (!writeRuntime(next, slot)) return false;
+  const back = readRuntime(slot);
+  const cleaned = back.state === 'ok' && runtimeMatches(next, back.value);
+  if (cleaned && current.release) CONFIRMED_RELEASES.delete(releaseKey(current.release));
+  return cleaned;
 }
 // ===== 跨页在途占位（随草稿落盘） =====
 // record.live = [{ token, at, session? }]。
@@ -242,23 +281,25 @@ function newLiveToken() {
   return `lt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 // 只释放本页自己的占位（按归属）；草稿已被替换/结束时不动作。
-function leaveLive(requestId, token) {
+function leaveLive(requestId, token, scope) {
   if (!shortText(requestId, 160) || !shortText(token, 80)) return false;
-  const current = read();
+  const current = read(scope);
   if (current.state !== 'ok' || current.record.requestId !== requestId) return false;
   const before = liveList(current.record);
   const after = before.filter(item => item.token !== token);
   if (after.length === before.length) return false;
-  return finish(requestId, { live: after });
+  return finish(requestId, { live: after }, scope);
 }
 // ===== 解除标记 =====
-function releaseMarker() {
-  const runtime = readRuntime();
+function releaseMarker(scope) {
+  let slot;
+  try { slot = slotFor(scope); } catch (error) { return { state: 'corrupt' }; }
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok') return { state: 'corrupt' };
   return { state: 'ok', marker: runtime.value.release };
 }
 function markerFor(scope) {
-  const found = releaseMarker();
+  const found = releaseMarker(scope);
   if (found.state !== 'ok' || !found.marker) return null;
   const marker = found.marker;
   return marker.envId === scope.envId && marker.userId === scope.userId &&
@@ -268,24 +309,24 @@ function markerFor(scope) {
 // 覆盖整表之前先把「当时的完整旧表 + 本次新增编号」写进运行期键；
 // 之后无论回读失败、校验失败还是进程退出，恢复时都能据此重新做完整核对，
 // 不依赖「出错之后再写一次阻断标记」——那次写入本身也可能失败。
-function writeGuard(scope, adding, prior) {
-  const runtime = readRuntime();
+function writeGuard(scope, adding, prior, slot) {
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok') return false;
   if (runtime.value.guard) return false;
   const guard = { envId: scope.envId, userId: scope.userId, projectId: scope.projectId,
     adding, at: Date.now(), entries: prior };
   const next = { ...runtime.value, guard };
-  if (!writeRuntime(next)) return false;
-  const back = readRuntime();
+  if (!writeRuntime(next, slot)) return false;
+  const back = readRuntime(slot);
   return back.state === 'ok' && runtimeMatches(next, back.value);
 }
-function clearGuard() {
-  const runtime = readRuntime();
+function clearGuard(slot) {
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok') return false;
   if (!runtime.value.guard) return true;
   const next = { ...runtime.value, guard: null };
-  if (!writeRuntime(next)) return false;
-  const back = readRuntime();
+  if (!writeRuntime(next, slot)) return false;
+  const back = readRuntime(slot);
   return back.state === 'ok' && runtimeMatches(next, back.value);
 }
 // 只有两种情形可以继续：
@@ -295,15 +336,15 @@ function clearGuard() {
 //
 // R2-i：核对本身只读——checkGuard 只判断形态，不清任何依据；
 // 清理（reconcileGuard）只在用户确认后的 finishLocal 同步段里发生。
-function checkGuard(preread) {
-  const runtime = preread || readRuntime();
+function checkGuard(slot, preread) {
+  const runtime = preread || readRuntime(slot);
   if (runtime.state !== 'ok') {
     return { state: 'corrupt', code: 'DRAFT_RUNTIME_CORRUPT',
       message: '本机发送协调记录无法读取，未结束；本机草稿保持不变。' };
   }
   const guard = runtime.value.guard;
   if (!guard) return { state: 'none' };
-  const archives = readArchives();
+  const archives = readArchives(slot);
   if (archives.state !== 'ok') {
     return { state: 'blocked', code: 'DRAFT_ARCHIVE_CORRUPT',
       message: '本机已结束草稿的记录无法核对，未结束；本机草稿保持不变。' };
@@ -319,10 +360,10 @@ function checkGuard(preread) {
   return { state: 'consistent', form: unchanged ? 'unchanged' : 'landed' };
 }
 // 写路径：仅在用户确认后的结束流程中调用，把已核对一致的依据清掉。
-function reconcileGuard(preread) {
-  const checked = checkGuard(preread);
+function reconcileGuard(slot) {
+  const checked = checkGuard(slot);
   if (checked.state !== 'consistent') return checked;
-  if (!clearGuard()) {
+  if (!clearGuard(slot)) {
     return { state: 'blocked', code: 'DRAFT_ARCHIVE_GUARD_STUCK',
       message: '本机归档核验依据未能清除，未结束；请稍后重试。' };
   }
@@ -333,7 +374,9 @@ function reconcileGuard(preread) {
 // - pending（REMOVING，或 RELEASED 但本实例没有亲自核对过）：须用户按原快照主动核对；
 // - released（本实例已核对完成）：只做标记清理，清理失败也不阻塞新建（新建时会再试）。
 function resolveReleased(scope) {
-  const runtime = readRuntime();
+  let slot;
+  try { slot = slotFor(scope); } catch (error) { return { state: 'none' }; }
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok' || !runtime.value.release) return { state: 'none' };
   const marker = runtime.value.release;
   if (marker.envId !== scope.envId || marker.userId !== scope.userId ||
@@ -341,16 +384,18 @@ function resolveReleased(scope) {
   if (marker.phase !== RELEASE_PHASES.RELEASED || !isConfirmed(marker)) {
     return { state: 'pending', marker };
   }
-  return { state: 'released', marker, cleaned: clearRelease(runtime.value) };
+  return { state: 'released', marker, cleaned: clearRelease(runtime.value, slot) };
 }
 
 // 本请求是否仍是本机唯一当前草稿且未被结束（旧页异步返回到下一发送前的终止判断）。
 function requestAlive(scope, requestId) {
   if (!isPlainObject(scope) || !shortText(requestId, 160)) return false;
-  const current = read();
+  let slot;
+  try { slot = slotFor(scope); } catch (error) { return false; }
+  const current = readSlot(slot);
   if (current.state !== 'ok' || current.record.requestId !== requestId ||
       !matches(current.record, scope)) return false;
-  const archived = archivedIds();
+  const archived = archivedIds(slot);
   return archived.state === 'ok' && !archived.ids.has(requestId);
 }
 
@@ -377,19 +422,15 @@ function sameEntriesExcept(expected, actual, exceptId) {
   }
   return true;
 }
-function entryOf(requestId) {
-  const archives = readArchives();
-  return archives.state === 'ok' && archives.entries[requestId] ? archives.entries[requestId] : null;
-}
 // 解除未确认后的受控收尾：绑定原编号与完整作用域 → 核对完整快照 → 槽已空 → 标记 RELEASED。
 // 快照缺失/损坏/错号/错作用域一律零完成、零清除；不重发业务、不新建。
-function completeRelease(apiRef, marker, scope) {
+function completeRelease(apiRef, marker, scope, storageSlot) {
   if (!isPlainObject(marker) || marker.envId !== scope.envId || marker.userId !== scope.userId ||
       marker.projectId !== scope.projectId) {
     return { ok: false, code: 'DRAFT_RELEASE_SCOPE_MISMATCH',
       message: '本机未确认的结束不属于当前账号或项目，未核对。' };
   }
-  const archives = readArchives();
+  const archives = readArchives(storageSlot);
   if (archives.state !== 'ok') {
     return { ok: false, code: 'DRAFT_ARCHIVE_CORRUPT', message: '本机已结束草稿的记录无法核对，未完成核对。' };
   }
@@ -403,34 +444,34 @@ function completeRelease(apiRef, marker, scope) {
     return { ok: false, code: 'DRAFT_RELEASE_SNAPSHOT_MISMATCH',
       message: '本机快照与原编号或作用域不一致，未完成核对，也不清除解除标记。' };
   }
-  const slot = read();
+  const slot = readSlot(storageSlot);
   if (slot.state === 'corrupt') {
     return { ok: false, code: 'DRAFT_CORRUPT', message: '本机草稿槽无法识别，未完成核对。' };
   }
   if (slot.state === 'ok') {
-    if (slot.record.requestId !== marker.requestId) {
+    if (slot.record.requestId !== marker.requestId || !matches(slot.record, scope)) {
       return { ok: false, code: 'DRAFT_RELEASE_SLOT_OCCUPIED', message: '本机草稿槽已被另一笔占用，未完成核对。' };
     }
     if (!isFinishable(slot.record)) {
       return { ok: false, code: 'DRAFT_NOT_FINISHABLE', message: '这一笔已不满足本机结束条件，未完成核对。' };
     }
-    try { apiRef.removeStorageSync(KEY); }
+    try { apiRef.removeStorageSync(storageSlot.draft); }
     catch (error) {
       return { ok: false, code: 'DRAFT_RELEASE_FAILED', message: '本机草稿未能解除占用，未完成核对；完整快照已保留。' };
     }
-    if (read().state !== 'none') {
+    if (readSlot(storageSlot).state !== 'none') {
       return { ok: false, code: 'DRAFT_RELEASE_UNVERIFIED',
         message: '本机草稿解除后未确认清空，未完成核对；请稍后重试。' };
     }
   }
-  return markReleased(marker, entry);
+  return markReleased(marker, entry, storageSlot);
 }
 
 // 把解除标记推进到 RELEASED，并按完整预期内容回读；不一致即退回 REMOVING，不算完成。
 // R2-f：这里的 RELEASED 只是「写入完成候选」；只有回读一致后本实例才记为已确认。
 // 回读失败（甚至回退也失败，磁盘停在 RELEASED）时，本实例不记确认——重建后必须重新核对。
-function markReleased(marker, entry) {
-  const runtime = readRuntime();
+function markReleased(marker, entry, slot) {
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok') {
     return { ok: false, code: 'DRAFT_RUNTIME_CORRUPT', message: '本机发送协调记录无法读取，未完成核对。' };
   }
@@ -448,13 +489,13 @@ function markReleased(marker, entry) {
       existing: !!entry, mode: 'release', alreadyDone: true };
   }
   const next = { ...runtime.value, release: { ...current, phase: RELEASE_PHASES.RELEASED } };
-  if (!writeRuntime(next)) {
+  if (!writeRuntime(next, slot)) {
     return { ok: false, code: 'DRAFT_RELEASE_MARK_FAILED', message: '本机解除标记未能保存，未确认完成。' };
   }
-  const back = readRuntime();
+  const back = readRuntime(slot);
   if (back.state !== 'ok' || !runtimeMatches(next, back.value)) {
     // 回读不一致：把标记退回 REMOVING，绝不让「未确认」被后续页面当成已完成。
-    const rolled = rollbackRelease(current);
+    const rolled = rollbackRelease(current, slot);
     return { ok: false, code: rolled ? 'DRAFT_RELEASE_UNVERIFIED' : 'DRAFT_RELEASE_MARK_UNVERIFIED',
       message: rolled
         ? '本机解除标记回读不一致，已退回未确认状态；请稍后重试核对。'
@@ -466,12 +507,12 @@ function markReleased(marker, entry) {
 }
 
 // 回读失败时把阶段退回 REMOVING：只回退同一个标记，不叠加第二个清理标记。
-function rollbackRelease(marker) {
-  const runtime = readRuntime();
+function rollbackRelease(marker, slot) {
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok') return false;
   const next = { ...runtime.value, release: { ...marker, phase: RELEASE_PHASES.REMOVING } };
-  if (!writeRuntime(next)) return false;
-  const back = readRuntime();
+  if (!writeRuntime(next, slot)) return false;
+  const back = readRuntime(slot);
   return back.state === 'ok' && runtimeMatches(next, back.value);
 }
 
@@ -489,9 +530,9 @@ function isFinishable(record) {
 // 已结束快照表：{ schema, entries: { [requestId]: entry } }。
 // 每条 entry 保存原草稿完整快照与结束原因/本机时间；同一编号重复结束不覆盖不同快照。
 // 读取失败或内容不合规一律返回 corrupt —— 无法证明「该编号未结束」时不得放行保存/发送。
-function readArchives() {
+function readArchives(slot = LEGACY) {
   let raw;
-  try { raw = api().getStorageSync(ARCHIVE_KEY); }
+  try { raw = api().getStorageSync(slot.archive); }
   catch (error) { return { state: 'corrupt' }; }
   if (raw === undefined || raw === null || raw === '') return { state: 'ok', entries: {} };
   let value = raw;
@@ -508,19 +549,26 @@ function readArchives() {
         !shortText(entry.userId, 100) || !shortText(entry.projectId, 100) ||
         !shortText(entry.archivedAt, 60) || entry.timeSource !== FINISH_TIME_SOURCE ||
         entry.reason !== FINISH_REASON || !isFinishable(entry.draft) ||
-        entry.draft.requestId !== requestId || !matches(entry.draft, entry)) return { state: 'corrupt' };
+        entry.draft.requestId !== requestId || !matches(entry.draft, entry) ||
+        (slot.scope && !matches(entry, slot.scope))) return { state: 'corrupt' };
     entries[requestId] = entry;
   }
   return { state: 'ok', entries };
 }
 
 // save / finish / markPublishSent 共用：已结束编号是本机不可复活的事实。
-function archivedIds() {
-  const archives = readArchives();
-  return archives.state === 'corrupt' ? { state: 'corrupt' } : { state: 'ok', ids: new Set(Object.keys(archives.entries)) };
+function archivedIds(slot) {
+  const archives = readArchives(slot);
+  if (archives.state === 'corrupt') return archives;
+  if (slot === LEGACY) return { state: 'ok', ids: new Set(Object.keys(archives.entries)) };
+  const legacy = readArchives();
+  if (legacy.state === 'corrupt') return legacy;
+  // 旧归档仍是原作用域的不可复活事实，使用新槽也必须识别旧笔。
+  const entries = Object.values(legacy.entries).filter(entry => matches(entry, slot.scope));
+  return { state: 'ok', ids: new Set([...Object.keys(archives.entries), ...entries.map(entry => entry.requestId)]) };
 }
-function assertNotArchived(requestId) {
-  const archived = archivedIds();
+function assertNotArchived(requestId, slot) {
+  const archived = archivedIds(slot);
   if (archived.state === 'corrupt') {
     throw occupied('本机已结束草稿的记录无法核对，已停止保存与发送。', 'DRAFT_ARCHIVE_CORRUPT');
   }
@@ -531,19 +579,13 @@ function assertNotArchived(requestId) {
 // 上一次「解除」未被确认时，本机草稿槽的真实状态未知：一律不允许开始新笔或覆盖。
 // R2-f：RELEASED 只是写入完成候选——只有本实例亲自核对过（CONFIRMED）才算完成，
 // 重建实例必须回到用户主动核对，不能凭该值清掉唯一待核对事实并放行新笔。
-// R2-h：runtime 只有一个 release 槽，它是全机共享事实，不是按账号/项目分表。
-// 另一作用域的解除同样占着这个槽：不得覆盖、转移、代为完成或清除；
-// 只有「更新本作用域同一笔已存在草稿」不改变槽归属，可以继续。
-// R2-j：即使是「本实例已确认完成」的异作用域 RELEASED 也不能放行新笔——
-// 该确认只活在本实例内存里，重建后会退回 pending，而那时槽里已是新笔的草稿，
-// 双方都走不到现有清理/核对路径。因此放行条件只有一个：槽真的被原作用域清掉。
+// 独立槽的结束流程只阻塞自身。旧槽上的解除标记仍只由原作用域完成和清除。
 function sameScope(entry, scope) {
   return !!entry && !!scope && entry.envId === scope.envId && entry.userId === scope.userId &&
     entry.projectId === scope.projectId;
 }
-function assertNoPendingRelease(snapshot) {
-  const scope = snapshot ? { envId: snapshot.envId, userId: snapshot.userId, projectId: snapshot.projectId } : null;
-  const runtime = readRuntime();
+function assertNoPendingRelease(scope, slot) {
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok') {
     throw occupied('本机发送协调记录无法读取，已停止保存与发送。', 'DRAFT_RUNTIME_CORRUPT');
   }
@@ -555,14 +597,7 @@ function assertNoPendingRelease(snapshot) {
   const release = runtime.value.release;
   if (!release) return;
   if (!sameScope(release, scope)) {
-    // 共享槽被另一作用域占用：无论它是否已在本实例核对完成，都不由本作用域放行新笔，
-    // 也不代清、转移或覆盖；只有「更新本作用域同一笔已存在草稿」可以继续。
-    const current = read();
-    const samePen = current.state === 'ok' && current.record.requestId === snapshot.requestId &&
-      matches(current.record, scope);
-    if (samePen) return;
-    throw occupied('本机还有另一账号或项目的「结束草稿」记录未清理，暂不能新建；' +
-      '请回到原记录完成核对后再试，本机不会替你清除或代替完成它。', 'DRAFT_RELEASE_FOREIGN_PENDING');
+    throw occupied('本机草稿与结束记录的归属不一致，已停止保存与发送。', 'DRAFT_RELEASE_FOREIGN_PENDING');
   }
   if (release.phase !== RELEASE_PHASES.RELEASED) {
     throw occupied('本机上一次「结束草稿」尚未确认完成，请回到原记录完成核对后再新建。', 'DRAFT_RELEASE_UNRESOLVED');
@@ -572,7 +607,7 @@ function assertNoPendingRelease(snapshot) {
       'DRAFT_RELEASE_UNCONFIRMED');
   }
   // 已确认完成：顺手清掉标记；清不掉就明说，不能带着旧标记开始新笔。
-  if (!clearRelease(runtime.value)) {
+  if (!clearRelease(runtime.value, slot)) {
     throw occupied('本机上一次「结束草稿」已核对完成，但解除标记未能清理，暂不能新建；请稍后重试。',
       'DRAFT_RELEASE_CLEANUP_FAILED');
   }
@@ -586,36 +621,38 @@ function inspectFinish(scope, requestId) {
       !shortText(scope.projectId, 100) || !shortText(requestId, 160)) {
     return { ok: false, code: 'DRAFT_FINISH_INPUT_INVALID', message: '本机草稿信息不完整，未结束；本机草稿保持不变。' };
   }
-  const runtime = readRuntime();
+  let slot;
+  try { slot = slotFor(scope); } catch (error) {
+    return { ok: false, code: error.code || 'DRAFT_STORAGE_UNAVAILABLE', message: error.message };
+  }
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok') {
     return { ok: false, code: 'DRAFT_RUNTIME_CORRUPT', message: '本机发送协调记录无法读取，未结束。' };
   }
-  // 共享解除槽被另一作用域占用：不查看、不清除、不代替完成，直接拒绝（零写入）。
-  // R2-j：这里不区分「是否已在本实例确认完成」——异作用域的完成事实只能由它自己清理，
-  // 否则会在重建后与新笔互相锁死。
+  // 旧草稿与解除标记发生归属冲突时，保留证据并停手。
   if (runtime.value.release && !sameScope(runtime.value.release, scope)) {
     return { ok: false, code: 'DRAFT_RELEASE_FOREIGN_PENDING',
       message: '本机还有另一账号或项目的「结束草稿」记录未清理，这里不能结束；本机不会读取或清除它。' };
   }
   // 上次整表写入留下的核验依据：只读判断形态，不一致就持续阻断。
-  const guard = checkGuard(runtime);
+  const guard = checkGuard(slot, runtime);
   if (guard.state === 'corrupt' || guard.state === 'blocked') {
     return { ok: false, code: guard.code, message: guard.message };
   }
-  const current = read();
+  const current = readSlot(slot);
   if (current.state === 'corrupt') {
     return { ok: false, code: 'DRAFT_CORRUPT', message: '本机现场记录草稿无法识别，未结束；本机草稿保持不变。' };
   }
   if (current.state !== 'ok') {
     // 上次解除未被确认：草稿槽可能已空，但必须按原编号与完整快照再做一次受控核对。
-    const marker = markerFor(scope);
+    const marker = matches(runtime.value.release, scope) ? runtime.value.release : null;
     if (marker) {
       // 恢复必须绑定原编号：调用方传入的编号必须就是这次未完成解除的编号。
       if (marker.requestId !== requestId) {
         return { ok: false, code: 'DRAFT_RELEASE_MISMATCH',
           message: '本机未确认的结束属于另一笔记录，未核对；本机草稿保持不变。' };
       }
-      return { ok: true, mode: 'release', marker };
+      return { ok: true, mode: 'release', marker, slot };
     }
     return { ok: false, code: 'DRAFT_NOT_FOUND', message: '本机没有可结束的现场记录草稿。' };
   }
@@ -635,7 +672,7 @@ function inspectFinish(scope, requestId) {
     return { ok: false, code: 'DRAFT_IN_FLIGHT',
       message: '同一笔提交仍在其他页面进行中，暂不能结束；请等它结束后再试，本机草稿保持不变。' };
   }
-  const archives = readArchives();
+  const archives = readArchives(slot);
   if (archives.state === 'corrupt') {
     return { ok: false, code: 'DRAFT_ARCHIVE_CORRUPT', message: '本机已结束草稿的记录无法核对，未结束。' };
   }
@@ -644,7 +681,7 @@ function inspectFinish(scope, requestId) {
     return { ok: false, code: 'DRAFT_ARCHIVE_CONFLICT',
       message: '本机已存在同一编号的不同快照，未结束，也不覆盖原快照。' };
   }
-  return { ok: true, mode: 'draft', record, existing: !!existing };
+  return { ok: true, mode: 'draft', record, existing: !!existing, slot };
 }
 
 // 同步结束：先写入完整快照并回读一致，再解除当前占用。
@@ -658,13 +695,14 @@ function finishLocal(scope, requestId) {
   }
   const inspected = inspectFinish(scope, requestId);
   if (!inspected.ok) return inspected;
+  const { slot } = inspected;
   // R2-i：只读预检已通过（作用域、原编号、当前状态都核对过），到这里才推进依据清理。
-  const guard = reconcileGuard();
+  const guard = reconcileGuard(slot);
   if (guard.state === 'corrupt' || guard.state === 'blocked') {
     return { ok: false, code: guard.code, message: guard.message };
   }
-  if (inspected.mode === 'release') return completeRelease(apiRef, inspected.marker, scope);
-  const archives = readArchives();
+  if (inspected.mode === 'release') return completeRelease(apiRef, inspected.marker, scope, slot);
+  const archives = readArchives(slot);
   if (archives.state !== 'ok') {
     return { ok: false, code: 'DRAFT_ARCHIVE_CORRUPT', message: '本机已结束草稿的记录无法核对，未结束。' };
   }
@@ -680,24 +718,24 @@ function finishLocal(scope, requestId) {
       draft: inspected.record };
     // R2-g：覆盖整表之前，先把「完整旧表 + 本次新增编号」落盘为核验依据。
     // 依据写不下去就先停手——绝不在没有依据的情况下覆盖旧表。
-    if (!writeGuard(scope, requestId, prior)) {
+    if (!writeGuard(scope, requestId, prior, slot)) {
       return { ok: false, code: 'DRAFT_ARCHIVE_GUARD_FAILED',
         message: '本机归档核验依据未能保存，未结束；本机草稿与旧表保持不变。' };
     }
     const expected = { ...prior, [requestId]: entry };
-    try { apiRef.setStorageSync(ARCHIVE_KEY, JSON.stringify({ schema: ARCHIVE_SCHEMA, entries: expected })); }
+    try { apiRef.setStorageSync(slot.archive, JSON.stringify({ schema: ARCHIVE_SCHEMA, entries: expected })); }
     catch (error) {
       return { ok: false, code: 'DRAFT_ARCHIVE_WRITE_FAILED', message: '本机快照未能保存，未结束；本机草稿保持不变。' };
     }
     // 回读必须覆盖本次预期写入的完整归档（含历史条目），不能只比较新增条目。
-    const verify = readArchives();
+    const verify = readArchives(slot);
     if (verify.state !== 'ok' || !sameEntries(expected, verify.entries)) {
       // 依据仍在：下次进入会先按它重新完整核对，不一致即持续阻断，且绝不重写旧表。
       return { ok: false, code: 'DRAFT_ARCHIVE_VERIFY_FAILED',
         message: '本机归档与其他历史快照不一致或无法回读，已停止结束；本机不会覆盖旧表，请交维护人员核对。' };
     }
     // 核对通过才清依据；清不掉就不启动解除（下次进入按依据重做一次核对）。
-    if (!clearGuard()) {
+    if (!clearGuard(slot)) {
       return { ok: false, code: 'DRAFT_ARCHIVE_GUARD_STUCK',
         message: '本机归档已核对，但核验依据未能清除，未结束；请稍后重试。' };
     }
@@ -705,30 +743,30 @@ function finishLocal(scope, requestId) {
   // 已有条目：写入时已通过完整回读核对并清掉依据；若上次未通过，依据会留在本机，
   // 上面的 reconcileGuard 会先阻断，绝不会因为「本条已存在」而跳过整表核验。
   // 解除前先落盘 REMOVING 标记：移除后一旦回读失败或进程退出，重建可识别。
-  const runtime = readRuntime();
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok') {
     return { ok: false, code: 'DRAFT_RUNTIME_CORRUPT', message: '本机在途记录无法核对，未结束；本机草稿保持不变。' };
   }
   const marker = { requestId, envId: scope.envId, userId: scope.userId, projectId: scope.projectId,
     at: Date.now(), phase: RELEASE_PHASES.REMOVING };
   const next = { ...runtime.value, release: marker };
-  if (!writeRuntime(next)) {
+  if (!writeRuntime(next, slot)) {
     return { ok: false, code: 'DRAFT_RELEASE_MARK_FAILED', message: '本机解除标记未能保存，未结束；本机草稿保持不变。' };
   }
-  const marked = readRuntime();
+  const marked = readRuntime(slot);
   if (marked.state !== 'ok' || !runtimeMatches(next, marked.value)) {
     return { ok: false, code: 'DRAFT_RELEASE_MARK_UNVERIFIED', message: '本机解除标记回读不一致，未结束；本机草稿保持不变。' };
   }
-  try { apiRef.removeStorageSync(KEY); }
+  try { apiRef.removeStorageSync(slot.draft); }
   catch (error) {
     return { ok: false, code: 'DRAFT_RELEASE_FAILED', message: '本机草稿未能解除占用，未结束；完整快照已保留，可稍后重试。' };
   }
-  if (read().state !== 'none') {
+  if (readSlot(slot).state !== 'none') {
     return { ok: false, code: 'DRAFT_RELEASE_UNVERIFIED',
       message: '本机草稿解除后未确认清空，未完成；完整快照与解除标记已保留，请稍后重试核对。' };
   }
   // 槽已确认清空 → 把标记推进到 RELEASED 并按完整预期回读；失败即退回 REMOVING。
-  const done = markReleased(marker, entry);
+  const done = markReleased(marker, entry, slot);
   if (!done.ok) return done;
   return { ok: true, requestId, archivedAt: entry.archivedAt, existing: !!archives.entries[requestId], mode: 'draft' };
 }
@@ -755,9 +793,10 @@ function immutable(record) {
 function save(snapshot, liveToken) {
   if (!validDraft(snapshot)) throw new Error('现场记录草稿内容不完整，已停止发送。');
   const token = shortText(liveToken, 80) ? liveToken : '';
-  assertNotArchived(snapshot.requestId);
-  assertNoPendingRelease(snapshot);
-  const current = read();
+  const slot = slotFor(snapshot);
+  assertNotArchived(snapshot.requestId, slot);
+  assertNoPendingRelease(snapshot, slot);
+  const current = readSlot(slot);
   if (current.state === 'corrupt') {
     throw occupied('本机存在无法识别的现场记录草稿，已停止发送。', 'DRAFT_CORRUPT');
   }
@@ -768,6 +807,9 @@ function save(snapshot, liveToken) {
       throw occupied('本机存在其他账号、环境或项目的未提交草稿，已停止发送。', 'DRAFT_FOREIGN');
     }
     if (old.requestId === snapshot.requestId) {
+      if (old.businessDate !== snapshot.businessDate) {
+        throw occupied('原提交的报工日期不可修改，请核对原笔。', 'DRAFT_IMMUTABLE');
+      }
       if (old.state === 'published') {
         // S1：成功终态同号重放一律拒绝——原编号已确认发布，改内容重发会被服务端判重，
         // 开启下一笔必须走新编号的新草稿。
@@ -790,7 +832,7 @@ function save(snapshot, liveToken) {
       // 同号且发布未决以外：允许补拍、部分文件复用、重新编辑与进度更新。
       // 本页占位随同一次写入落盘，不额外增加写盘次数。
       const next = token ? { ...snapshot, live: mergeLive(old, token, Date.now()) } : snapshot;
-      api().setStorageSync(KEY, JSON.stringify(next));
+      api().setStorageSync(slot.draft, JSON.stringify(next));
       return next;
     }
     // 另一类记录（巡检 / 师傅日常记录）的未完成草稿必须保留：早先打开的页面不得以新编号
@@ -804,13 +846,18 @@ function save(snapshot, liveToken) {
     if (immutable(old)) {
       throw occupied('本机已有结果未知的发布，不换号、不清除、不重复发送。', 'DRAFT_OCCUPIED');
     }
+    // 业务发布前的失败也可能有照片仍在投递，或已收件但回执未到。
+    if (old.state !== 'published' && (liveList(old).length ||
+        old.uploads.some(row => row.status === 'sending' || row.status === 'upload_unknown'))) {
+      throw occupied('原施工记录仍有提交或影像收件待核实，请返回原排工卡按原编号核对。');
+    }
     // published / failed / 编辑中：允许开启下一笔（明确拒绝后的重新编辑路径）。
     if (old.state !== 'published' && old.state !== 'failed' && old.state !== 'draft') {
       throw occupied('本机已有未完成的现场记录草稿，不重复发送、不覆盖。');
     }
   }
   const fresh = token ? { ...snapshot, live: mergeLive(null, token, Date.now()) } : snapshot;
-  api().setStorageSync(KEY, JSON.stringify(fresh));
+  api().setStorageSync(slot.draft, JSON.stringify(fresh));
   return fresh;
 }
 
@@ -822,20 +869,22 @@ function save(snapshot, liveToken) {
 // - 冻结原负载（publishSent=true）只能从可编辑状态 draft/uploading/failed 进入，不得对未决重复冻结。
 // S3-a 纵深防御：发布已发送后的任何调用方都不得清除冻结负载或解除发送标记；
 // 迟到拒绝不能清掉其他页面正在恢复的同号请求依据，只有核对成功（→published）能终结。
-function finish(requestId, patch) {
+function finish(requestId, patch, scope) {
   if (!shortText(requestId, 160) || !isPlainObject(patch)) return false;
+  let slot;
+  try { slot = slotFor(scope); } catch (error) { return false; }
   // 已结束编号不可复活：迟到回调、旧页快照、冻结发送一律到此为止。
-  const archived = archivedIds();
+  const archived = archivedIds(slot);
   if (archived.state === 'corrupt' || archived.ids.has(requestId)) return false;
   // 本请求已进入「解除未确认」，或整表写入尚未核对完成：不接受任何进度写入。
-  const runtime = readRuntime();
+  const runtime = readRuntime(slot);
   if (runtime.state !== 'ok') return false;
   if (runtime.value.guard) return false;
   if (runtime.value.release && runtime.value.release.requestId === requestId) return false;
   const allowed = ['uploads', 'state', 'publishSent', 'publishPayload', 'live'];
   if (Object.keys(patch).some(key => !allowed.includes(key))) return false;
-  const current = read();
-  if (current.state !== 'ok' || current.record.requestId !== requestId) return false;
+  const current = readSlot(slot);
+  if (current.state !== 'ok' || current.record.requestId !== requestId || (scope && !matches(current.record, scope))) return false;
   const old = current.record;
   if (old.state === 'published') return false;
   // R6-b：同一提交的旧快照（更晚恢复的页面、迟到的旧页回调）不得降级或丢弃已发送进度。
@@ -861,19 +910,27 @@ function finish(requestId, patch) {
   }
   const next = { ...old, ...patch, updatedAt: new Date().toISOString() };
   if (!validDraft(next)) return false;
-  try { api().setStorageSync(KEY, JSON.stringify(next)); }
+  try { api().setStorageSync(slot.draft, JSON.stringify(next)); }
   catch (error) { return false; }
   return true;
 }
 
 // 发送 publish 之前冻结原负载；写盘失败必须零发送。
-function markPublishSent(requestId, publishPayload) {
-  return finish(requestId, { state: 'uploading', publishSent: true, publishPayload });
+function markPublishSent(requestId, publishPayload, scope) {
+  return finish(requestId, { state: 'uploading', publishSent: true, publishPayload }, scope);
 }
 
 function matches(record, scope) {
   return isPlainObject(record) && !!scope && record.envId === scope.envId &&
     record.userId === scope.userId && record.projectId === scope.projectId;
+}
+
+function pendingWorkerPublish(scope) {
+  const stored = read(scope);
+  if (stored.state !== 'ok') return null;
+  const record = stored.record;
+  return matches(record, scope) && record.mode !== 'inspection' && record.state !== 'published' &&
+    record.publishSent === true && record.publishPayload ? record : null;
 }
 
 // 临时文件三态：readable（可读取）/ missing（确认不存在）/ unverified（暂时查不到）。
@@ -944,7 +1001,7 @@ function checkPaths(record) {
   return { usable, stale, unverified, verifiable: true };
 }
 
-module.exports = { KEY, SCHEMA, STATES, ARCHIVE_KEY, ARCHIVE_SCHEMA, RUNTIME_KEY,
+module.exports = { KEY, SCHEMA, STATES, ARCHIVE_KEY, ARCHIVE_SCHEMA, RUNTIME_KEY, pendingWorkerPublish,
   read, save, finish, markPublishSent, matches, checkPaths, isMissingError, validDraft, validPublishPayload,
   isFinishable, readArchives, inspectFinish, finishLocal, requestAlive,
   liveOthers, newLiveToken, leaveLive, releaseMarker, markerFor, resolveReleased,

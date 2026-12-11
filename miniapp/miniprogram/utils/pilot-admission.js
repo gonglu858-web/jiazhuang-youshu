@@ -8,7 +8,8 @@ function allowed() {
 
 function stageProof(projectId, stage) {
   return { envId, pilotStage: true, enabled: allowed() && proof.stagesEnabled === true &&
-    projectId === proof.stageProjectId && ['拆改', '砌墙'].includes(stage), allowedProjectIds: [proof.stageProjectId] };
+    projectId === proof.stageProjectId && (stage === '拆改' || stage === '砌墙' && !proof.singleDemolition),
+    allowedProjectIds: [proof.stageProjectId] };
 }
 
 async function call(action, input = {}) {
@@ -29,4 +30,5 @@ async function call(action, input = {}) {
   return result;
 }
 
-module.exports = { allowed, call, stageProof };
+module.exports = { allowed, call, stageProof, teamTrial: proof.teamTrial === true, scheduleEnabled: proof.scheduleEnabled === true,
+  singleDemolition: proof.singleDemolition === true };

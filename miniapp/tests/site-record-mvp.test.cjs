@@ -1582,14 +1582,14 @@ function setup(options = {}) {
   // 外部 DB 边界：真实 wx-server-sdk 的 db.command.set 形状，供实际导出入口装配整字段赋值。
   db.command = { set: value => sdkSetField(value) };
   const storage = new MemoryStorage();
-  const fileIndex = new Map();
+  const fileIndex = options.phone?.fileIndex || new Map();
   const captureQueue = [];
   const calls = [];
   const ui = [];
   const modals = [];
   // 传给原生弹窗的非法参数（超长文案）单独留证：只记录，不改变产品调用流程。
   const modalViolations = [];
-  const drafts = new Map();
+  const drafts = options.phone?.drafts || new Map();
   const correctionPermits = new Map();
   let refuseCorrection = false, loseCorrectionReceipt = false;
   let counter = 0;
@@ -1625,6 +1625,7 @@ function setup(options = {}) {
       tempUrlHostAllowlist: Object.freeze(['synthetic-private.local'])
     }),
     syntheticSubstitute: true,
+    ...(options.pilotAdmission ? { pilotAdmission: options.pilotAdmission } : {}),
     note: '仅本地合成：不证明存储规则、首次上传归属、HTTPS 主机或图片参数已在平台验证。'
   });
   const MediaAppError = require('../cloudfunctions/memberAccess/service').AppError;
@@ -1632,7 +1633,7 @@ function setup(options = {}) {
     if (!condition) throw new MediaAppError(code, message);
   };
   const boundaries = new MemoryMediaBoundaries(storage, mediaConfig);
-  const service = createService(db, {
+  const serviceOptions = {
     now: clock,
     projectArchive: options.projectArchive,
     id: prefix => `${prefix}_${++counter}`,
@@ -1642,13 +1643,24 @@ function setup(options = {}) {
     envId: TARGET_ENV,
     siteMediaConfig: mediaConfig,
     siteMediaBoundaries: boundaries,
+    postPilotPhoto: async ({ key, bytes }) => {
+      const asset = Object.values(db.data.media_assets).find(row => row.cloudPath === key);
+      assert.equal(sha256(bytes), asset.photoDigest);
+      await storage.upload({ cloudPath: key, openid: asset.ownerOpenid, declared: asset.declared,
+        contentByte: bytes[0], filePath: 'synthetic-controlled-receiver' });
+      return 204;
+    },
     issueCorrectionUpload: async permit => {
       const ticket = 'synthetic-correction-' + (correctionPermits.size + 1);
       correctionPermits.set(ticket, permit);
       return { ticket, url: 'https://synthetic-correction.local/receive' };
     },
     siteMediaSetField: sdkSetField
-  });
+  };
+  const service = createService(db, serviceOptions);
+  const { siteRecord: _recordWindow, ...ordinaryPilot } = options.pilotAdmission || {};
+  const membershipService = options.pilotAdmission ? createService(db, { ...serviceOptions,
+    siteMediaConfig: { ...mediaConfig, pilotAdmission: ordinaryPilot } }) : null;
   // 独立 siteMedia 窄函数：穿过真实导出入口 createMain，只替换外部 SDK/HTTPS/fs/进程/DB 边界。
   // 不再用「整个处理器串行队列」模拟并发；唯一抢占由 media_assets 事务状态 + DB 提交冲突判定。
   const siteMediaEntry = require('../cloudfunctions/siteMedia/index.js');
@@ -1682,7 +1694,7 @@ function setup(options = {}) {
       hold.action = null;
       await new Promise(resolve => { hold.release = resolve; });
     }
-    if (args.data.action === 'publishSiteRecord' && dropPublish > 0) {
+    if (['publishSiteRecord', 'pilot:publishSiteRecord'].includes(args.data.action) && dropPublish > 0 && !result?.__rejected) {
       dropPublish -= 1; // 服务端已提交，响应丢失
       throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT' });
     }
@@ -1818,7 +1830,8 @@ function setup(options = {}) {
   const call = (who, action, body = {}) => { openid = who; return service.execute({ action, ...body }, { APPID, OPENID: openid, ENV: TARGET_ENV }); };
   const setOpenid = who => { openid = who; };
   return {
-    db, service, storage, boundaries, mediaConfig, siteMediaHandler, calls, ui, modals,
+    db, service, membershipService, storage, boundaries, mediaConfig, siteMediaHandler, calls, ui, modals,
+    wxContext: () => ({ APPID, OPENID: openid, ENV: TARGET_ENV }),
     modalViolations,
     drafts, fileIndex, captureQueue, call, setOpenid,
     correctionPermits,
@@ -1870,7 +1883,8 @@ function loadPage(pageFile, { source, requirePage = pageRequire() } = {}) {
 
 const wait = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
 
-async function seed(env, { projectName = '虚构测试 · 现场记录闭环' } = {}) {
+async function seed(env, { projectName = '虚构测试 · 现场记录闭环', trade = '水电', stage = '水电隐蔽工程',
+  startDate = TODAY, endDate = '2026-11-06', content = '水电开槽与布管（v1）' } = {}) {
   const owner = await env.call('openid-owner', 'identify');
   await env.db.collection('app_admins').add({ data: { _id: 'primary', userId: owner.userId, status: 'active' } });
   const project = await env.call('openid-owner', 'createProject', { name: projectName });
@@ -1880,7 +1894,7 @@ async function seed(env, { projectName = '虚构测试 · 现场记录闭环' } 
   const managerNumber = (await env.call('openid-manager', 'requestBindingNumber')).bindingNumber;
   await env.call('openid-owner', 'assignManager', { projectId: project.projectId, bindingNumber: managerNumber });
   const invitation = await env.call('openid-manager', 'createInvitation',
-    { projectId: project.projectId, role: '师傅', trades: ['水电'] });
+    { projectId: project.projectId, role: '师傅', trades: [trade] });
   await env.call('openid-worker', 'applyInvitation', { invitationCode: invitation.invitationCode });
   const worker = await env.call('openid-worker', 'identify');
   const workerNumber = (await env.call('openid-worker', 'requestBindingNumber')).bindingNumber;
@@ -1889,9 +1903,8 @@ async function seed(env, { projectName = '虚构测试 · 现场记录闭环' } 
   const manager = await env.call('openid-manager', 'identify');
   const created = await env.call('openid-manager', 'createSchedule', {
     projectId: project.projectId, requestId: 'req-synthetic-schedule',
-    form: { stage: '水电隐蔽工程', trade: '水电', workerUserId: worker.userId,
-      startDate: TODAY, endDate: '2026-11-06', expectedDate: '2026-11-06',
-      restDays: [], content: '水电开槽与布管（v1）' }
+    form: { stage, trade, workerUserId: worker.userId,
+      startDate, endDate, expectedDate: endDate, restDays: [], content }
   });
   return { projectId: project.projectId, scheduleId: created.scheduleId,
     workerUserId: worker.userId, managerUserId: manager.userId, ownerUserId: owner.userId };
@@ -3157,6 +3170,945 @@ test('云端默认关闭零请求：record/project 云模式不发任何云调�
 
 // ==================== 正向：3 照片 / 1 视频 ====================
 
+test('模拟12月8日开工：普通项目师傅发布拆改首条记录，管家重进见原安排与三图', async t => {
+  const instant = new Date('2026-12-08T02:00:00Z');
+  t.mock.timers.enable({apis:['Date'], now:instant.getTime()});
+  const env = setup({now:() => instant});
+  const ids = await seed(env, {trade:'拆改', stage:'拆改', startDate:'2026-12-08',
+    endDate:'2026-12-10', content:'全屋墙体拆改'});
+  const context = () => env.call('openid-worker','getSiteRecordContext',{projectId:ids.projectId});
+  assert.equal((await context()).todayUpdated, false);
+  const page = await readyRecordPage(env, ids);
+  for (let i = 0; i < 3; i++) env.queueFile({contentByte:0x41+i});
+  await fillAndCapture(page, 'image', 3);
+  page.setData({location:'全屋', note:'合成演练：首日进场记录'});
+  await page.submit();
+  await wait(80);
+  assert.equal(page.completed, true, page.data.submitError);
+  const rows = Object.values(env.db.data.site_records || {});
+  assert.equal(rows.length, 1);
+  const record = rows[0];
+  assert.equal(record.date,'2026-12-08');
+  assert.equal(record.publishedAt,instant.toISOString());
+  assert.equal(record.location,'全屋');
+  assert.equal(record.scheduleSnapshot.scheduleId,ids.scheduleId);
+  assert.equal(record.scheduleSnapshot.version,1);
+  assert.equal(record.scheduleSnapshot.content,'全屋墙体拆改');
+  assert.equal(record.scheduleSnapshot.expectedDate,'2026-12-10');
+  assert.equal(record.media.length,3);
+  assert.equal((await context()).todayUpdated,true);
+  env.setOpenid('openid-manager');
+  const view = loadPage('project/project.js');
+  view.onLoad({id:ids.projectId, mode:'site'});
+  await view.refreshSiteRecords(view.epoch);
+  assert.equal(view.data.siteRecords.length,1);
+  assert.equal(view.data.siteRecords[0].id,record._id);
+  await view.loadMedia({currentTarget:{dataset:{record:record._id}}});
+  assert.equal(view.data.siteRecords[0].mediaRows.filter(row=>row.url).length,3);
+  assert.equal(env.storage.uploadCalls.length,3);
+  assert.equal(Object.values(env.db.data.site_record_receipts || {}).length,1);
+  assert.equal(Object.values(env.db.data.audit_events).filter(row=>row.action==='publishSiteRecord').length,1);
+});
+
+if (process.env.TEAM_TRIAL_RECORD_CHECK === '1') {
+  const projectId = 'p_' + '4'.repeat(32);
+  const candidateRoot = path.resolve(process.env.TEAM_TRIAL_RECORD_CANDIDATE ||
+    path.join(__dirname, '../../artifacts/team-trial-record-local-20261207'), 'miniprogram');
+  const wxUser = who => 'u_' + sha256(Buffer.from(`${APPID}:${who}`)).slice(0, 40);
+  const worker = 'openid-pilot-demolition', manager = 'openid-pilot-manager', owner = 'openid-pilot-owner';
+  const start = Date.parse('2026-12-08T02:00:00Z');
+
+  async function pilotOpening(t, restDays = [], controlled = false, fixture = {}) {
+    const projectId = fixture.projectId || 'p_' + '4'.repeat(32);
+    let instant = start;
+    if (!fixture.phone) t.mock.timers.enable({ apis: ['Date'], now: instant });
+    const siteRecord = { enabled: true, writeEnabled: true, date: '2026-12-08', endsAtMs: start + 4 * 3600000 };
+    if (controlled) siteRecord.controlledPhotos = true;
+    let previewRoot = controlled ? path.join(fixture.candidate || process.env.TEAM_TRIAL_PHOTO_CANDIDATE, 'miniprogram') : candidateRoot;
+    const env = setup({ phone: fixture.phone, now: () => new Date(instant), pilotAdmission: { enabled: true, projectId, ownerUserId: wxUser(owner), siteRecord } });
+    const priorApp = global.getApp;
+    global.getApp = () => ({ globalData: { cloudReady: true } });
+    t.after(() => { global.getApp = priorApp; });
+    for (const who of [owner, manager, worker]) await env.membershipService.execute(
+      { action: 'identify' }, { APPID, OPENID: who, ENV: TARGET_ENV });
+    await env.db.collection('app_admins').add({ data: { _id: 'primary', userId: wxUser(owner), status: 'active' } });
+    const memberCall = (who, action, body = {}) => env.membershipService.execute({ action: 'pilot:' + action,
+      expectedActor: wxUser(who), ...body }, { APPID, OPENID: who, ENV: TARGET_ENV });
+    assert.equal((await memberCall(owner, 'createProject', { name: '虚构测试 · 首个试点开工记录' })).projectId, projectId);
+    const binding = await memberCall(manager, 'requestBindingNumber');
+    await memberCall(owner, 'assignManager', { projectId, bindingNumber: binding.bindingNumber });
+    const invitation = await memberCall(manager, 'createInvitation', { projectId, role: '师傅', trades: ['拆改'] });
+    await memberCall(worker, 'applyInvitation', { invitationCode: invitation.invitationCode });
+    const applicant = await memberCall(worker, 'requestBindingNumber');
+    await memberCall(manager, 'approveInvitation', { projectId, invitationId: invitation.invitationId, applicantNumber: applicant.bindingNumber });
+    // 与此前制品相同的停写排工服务，在此 SDK 上走真实创建事务，无预置安排。
+    const project = () => env.db.data.projects[projectId];
+    const schedule = require('../cloudfunctions/memberAccess/schedule-service').createScheduleService(env.db, {
+      now: () => new Date(instant), AppError: require('../cloudfunctions/memberAccess/service').AppError,
+      pilot: { projectId, writeEnabled: () => true, maintenanceEpoch: () => 3 },
+      audit: (tx, user, role, action, pid, subject, before, after) => tx.collection('audit_events').add({ data: {
+        _id: 'synthetic-pilot-opening-schedule-audit', actorUserId: user._id, actorRole: role, action, projectId: pid, subject, before, after
+      } })
+    });
+    const planned = await schedule.createSchedule(projectId, 'synthetic-opening-schedule', {
+      stage: '拆改', trade: '拆改', workerUserId: wxUser(worker), startDate: '2026-12-08', endDate: '2026-12-10',
+      expectedDate: '2026-12-10', restDays, content: '全屋墙体拆改'
+    }, { role: '管家', user: { _id: wxUser(manager) } });
+    let config = require(path.join(previewRoot, 'app.json'));
+    assert.deepEqual(config.pages, ['pages/access/access', 'pages/schedule/schedule', 'pages/record/record']);
+    const openingPage = route => {
+      const filename = path.resolve(previewRoot, 'pages', route);
+      return loadPage(route, { source: fs.readFileSync(filename, 'utf8'), requirePage: require('node:module').createRequire(filename) });
+    };
+    const navigate = () => new URL(env.ui.filter(item => item.type === 'navigate').at(-1).url, 'https://synthetic.local');
+    const schedulePage = async who => {
+      env.setOpenid(who);
+      const home = openingPage('access/access.js'); home.onLoad(); await home.onShow();
+      assert.deepEqual(Array.from(home.data.projects, row => row.id), [projectId]);
+      await home.selectProject({ currentTarget: { dataset: { id: projectId } } });
+      home.openPilotSchedule();
+      const route = navigate();
+      assert.equal(route.pathname, '/pages/schedule/schedule');
+      const page = openingPage('schedule/schedule.js'); page.onLoad(Object.fromEntries(route.searchParams)); await page.onShow();
+      return page;
+    };
+    const loadRecord = async route => {
+      assert.equal(route.pathname, '/pages/record/record');
+      const page = openingPage('record/record.js'); page.onLoad(Object.fromEntries(route.searchParams)); await wait();
+      return page;
+    };
+    const recordPage = async (schedulePage, review = false) => {
+      const before = env.ui.length;
+      schedulePage.openPilotRecord({ currentTarget: { dataset: review ? { review: '1' } : {} } });
+      assert.equal(env.ui.length, before + 1);
+      return loadRecord(navigate());
+    };
+    return { ...env, planned, project, siteRecord, schedulePage, recordPage, openingPage, loadRecord,
+      useCandidate(directory) {
+        previewRoot = path.resolve(directory, 'miniprogram');
+        config = require(path.join(previewRoot, 'app.json'));
+      },
+      setTime(time) { instant = time; t.mock.timers.setTime(instant); } };
+  }
+
+  if (process.env.TEAM_TRIAL_OLD_PROJECT_CANDIDATE) test('草稿共存：旧版异项目草稿存在时发布三图并找回原笔', async t => {
+    const oldProject = 'p_' + '5'.repeat(32);
+    const old = await pilotOpening(t, [], true, { projectId: oldProject, candidate: process.env.TEAM_TRIAL_OLD_PROJECT_CANDIDATE });
+    const oldWx = wx;
+    const oldPage = await old.recordPage(await old.schedulePage(worker));
+    for (let i = 0; i < 3; i++) old.queueFile({ path: 'wxfile://synthetic-old-project-' + i, contentByte: 77 + i });
+    await fillAndCapture(oldPage, 'image', 3);
+    const legacy = {
+      schema: 'site-record-draft/2', envId: TARGET_ENV, userId: wxUser(worker), projectId: oldProject,
+      requestId: oldPage.requestId, scheduleId: old.planned.scheduleId, scheduleVersion: 1,
+      location: '厨房', note: '合成旧项目原施工记录', media: oldPage.data.media, uploads: [],
+      state: 'failed', publishSent: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+    };
+    const original = JSON.stringify(legacy);
+    old.drafts.set(DRAFT_KEY, original);
+    oldPage.onUnload();
+
+    const f = await pilotOpening(t, [], true, { phone: old });
+    wx.arrayBufferToBase64 = bytes => Buffer.from(bytes).toString('base64');
+    wx.cloud.uploadFile = async () => assert.fail('不应直传');
+    const page = await f.recordPage(await f.schedulePage(worker));
+    assert.notEqual(page.requestId, legacy.requestId);
+    for (let i = 0; i < 3; i++) f.queueFile({ path: 'wxfile://synthetic-new-project-' + i, contentByte: 65 + i });
+    await fillAndCapture(page, 'image', 3);
+    f.dropPublishOnce();
+    await page.submit();
+    assert.equal(page.data.draftLocked, true, page.data.submitError);
+    page.onUnload();
+    f.siteRecord.writeEnabled = false;
+    const plan = await f.schedulePage(worker);
+    assert.deepEqual([plan.data.recordEntry, plan.data.recordReview], [false, true]);
+    const review = await f.recordPage(plan, true);
+    assert.equal(review.requestId, page.requestId);
+    const beforeReview = f.calls.length;
+    await review.submit();
+    assert.equal(review.completed, true, review.data.submitError);
+    assert.deepEqual(f.calls.slice(beforeReview).map(call => call.data.action), ['pilot:getSiteRecordReceipt']);
+    const [row] = Object.values(f.db.data.site_records);
+    assert.deepEqual([Object.keys(f.db.data.site_records).length, Object.keys(f.db.data.site_record_receipts).length,
+      Object.values(f.db.data.audit_events).filter(row => row.action === 'publishSiteRecord').length,
+      row.requestId, row.media.length, f.storage.uploadCalls.length], [1, 1, 1, page.requestId, 3, 3]);
+    const view = await f.schedulePage(manager);
+    assert.equal(view.data.pilotRecords[0].id, row._id);
+    assert.equal(view.data.pilotReport.doneCount, 1);
+    for (const media of row.media) await view.openPilotRecordMedia({ currentTarget: { dataset: { recordId: row._id, mediaId: media.id } } });
+    assert.equal(f.ui.filter(item => item.type === 'preview').length, 3);
+    assert.equal(f.drafts.get(DRAFT_KEY), original);
+    for (const [index, item] of legacy.media.entries()) {
+      assert.equal(old.fileIndex.get(item.path).contentByte, 77 + index);
+    }
+
+    global.wx = oldWx;
+    const reopened = await old.recordPage(await old.schedulePage(worker));
+    assert.equal(reopened.requestId, legacy.requestId);
+    assert.deepEqual([reopened.data.location, reopened.data.note, Array.from(reopened.data.images, item => item.path), reopened.data.canFinishDraft],
+      [legacy.location, legacy.note, Array.from(legacy.media, item => item.path), true]);
+    // 另一账号从同一项目进入时不还原旧原文或照片。
+    old.setOpenid(manager);
+    const managerPage = await old.loadRecord(new URL('/pages/record/record?mode=site&projectId=' + oldProject, 'https://synthetic.local'));
+    assert.deepEqual([managerPage.data.location, managerPage.data.note, managerPage.data.images.length], ['', '', 0]);
+    assert.equal(old.drafts.get(DRAFT_KEY), original);
+    t.diagnostic(JSON.stringify({ evidence: '异项目三图', records: 1, receipts: 1, publishAudits: 1, receiptReads: 1,
+      previews: 3, recordId: row._id, requestId: row.requestId, oldRequestId: legacy.requestId,
+      oldPhotos: reopened.data.images.length, oldState: JSON.parse(old.drafts.get(DRAFT_KEY)).state, legacyUnchanged: true }));
+  });
+
+  if (process.env.TEAM_TRIAL_DAILY_PHOTO_CANDIDATE) test('按日受控三图：同一排工保留旧首日并发布第二天', async t => {
+    const f = await pilotOpening(t, [], true);
+    wx.arrayBufferToBase64 = bytes => Buffer.from(bytes).toString('base64');
+    wx.cloud.uploadFile = async () => assert.fail('不应直传');
+    let page = await f.recordPage(await f.schedulePage(worker));
+    for (let i = 0; i < 3; i++) f.queueFile({ contentByte: 65 + i });
+    await fillAndCapture(page, 'image', 3);
+    page.setData({ location: '全屋', note: '合成首日旧式报工' });
+    f.dropPublishOnce();
+    await page.submit();
+    assert.equal(page.data.draftLocked, true, page.data.submitError);
+    const oldRequestId = page.requestId;
+    const firstPayload = f.calls.find(item => item.data.action === 'pilot:publishSiteRecord').data;
+    const first = structuredClone(f.db.data);
+    assert.equal(first.projects[projectId].pilotOpeningPhotoRequest, oldRequestId);
+    assert.deepEqual([Object.keys(first.site_records).length, Object.keys(first.media_assets).length,
+      Object.keys(first.site_record_receipts).length], [1, 3, 1]);
+    page.onUnload();
+    f.siteRecord.dailyPhotos = true;
+    f.useCandidate(process.env.TEAM_TRIAL_DAILY_PHOTO_CANDIDATE);
+    const { uploadId, declared } = firstPayload.media[0];
+    const oldPhoto = first.media_assets[uploadId];
+    const base = { projectId, scheduleId: f.planned.scheduleId, scheduleVersion: 1, trade: '拆改',
+      requestId: 'synthetic-extra-first-day', photoSlot: 0, declared, photoDigest: oldPhoto.photoDigest };
+    await assert.rejects(f.call(worker, 'pilot:prepareSiteMediaUpload', { ...base, businessDate: '2026-12-08' }), { code: 'BAD_INPUT' });
+    f.siteRecord.date = '2026-12-09';
+    f.siteRecord.endsAtMs = start + 86400000 + 4 * 3600000;
+    f.setTime(Date.parse('2026-12-08T15:59:59.999Z'));
+    await assert.rejects(f.call(worker, 'pilot:prepareSiteMediaUpload', { ...base, businessDate: '2026-12-09' }), { code: 'SCHEDULE_NOT_ACTIVE_TODAY' });
+    f.setTime(start + 86400000);
+    const oldReceive = { ...base, requestId: oldRequestId, uploadId,
+      photoBase64: Buffer.alloc(declared.bytes, 65).toString('base64') };
+    const oldPage = await f.recordPage(await f.schedulePage(worker));
+    assert.deepEqual([oldPage.requestId, oldPage.data.reviewOnly], [oldRequestId, true]);
+    const oldCalls = f.calls.length;
+    await oldPage.submit();
+    assert.equal(oldPage.completed, true, oldPage.data.submitError);
+    assert.deepEqual(f.calls.slice(oldCalls).map(item => item.data.action), ['pilot:getSiteRecordReceipt']);
+    oldPage.onUnload();
+    await assert.rejects(f.call(worker, 'pilot:receiveSiteRecordPhoto', oldReceive), { code: 'SCHEDULE_NOT_ACTIVE_TODAY' });
+    await assert.rejects(f.call(worker, 'pilot:receiveSiteRecordPhoto', { ...oldReceive, businessDate: '2026-12-09' }),
+      { code: 'MEDIA_DECLARATION_MISMATCH' });
+    assert.deepEqual(f.db.data, first);
+    const before = await f.schedulePage(manager);
+    assert.deepEqual([before.data.pilotReport.date, before.data.pilotReport.doneCount, before.data.pilotReport.pendingCount], ['2026-12-09', 0, 1]);
+    page = await f.recordPage(await f.schedulePage(worker));
+    for (let i = 0; i < 3; i++) f.queueFile({ contentByte: 75 + i });
+    await fillAndCapture(page, 'image', 3);
+    page.setData({ location: '厨房', note: '合成第二天报工' });
+    f.dropPublishOnce();
+    await page.submit();
+    assert.equal(page.data.draftLocked, true, page.data.submitError);
+    const current = JSON.parse(f.drafts.get(DRAFT_KEY));
+    assert.deepEqual([current.requestId, current.businessDate, current.publishPayload.businessDate],
+      [page.requestId, '2026-12-09', '2026-12-09']);
+    const rows = Object.values(f.db.data.site_records);
+    assert.deepEqual(rows.map(row => row.date).sort(), ['2026-12-08', '2026-12-09']);
+    const second = rows.find(row => row.date === '2026-12-09');
+    assert.equal(second.requestId, page.requestId);
+    assert.equal(second.scheduleId, f.planned.scheduleId);
+    assert.deepEqual([Object.keys(f.db.data.site_records).length, Object.keys(f.db.data.media_assets).length,
+      Object.keys(f.db.data.site_record_receipts).length,
+      Object.values(f.db.data.audit_events).filter(row => row.action === 'publishSiteRecord').length], [2, 6, 2, 2]);
+    for (const collection of ['site_records', 'media_assets', 'site_record_receipts', 'audit_events']) {
+      for (const [id, original] of Object.entries(first[collection])) assert.deepEqual(f.db.data[collection][id], original);
+    }
+    assert.equal(f.project().pilotOpeningPhotoRequest, oldRequestId);
+    assert.equal(new Set(rows.flatMap(row => row.media.map(item => item.id))).size, 6);
+    for (const [row, valueBase] of [[rows.find(row => row.date === '2026-12-08'), 65], [second, 75]]) {
+      for (const [index, media] of row.media.entries()) {
+        const ledger = f.db.data.media_assets[media.id];
+        assert.equal(ledger.recordId, row._id);
+        assert.equal(media.contentSha256, sha256(Buffer.alloc(media.bytes, valueBase + index)));
+      }
+    }
+    const after = await f.schedulePage(manager);
+    assert.deepEqual([after.data.pilotReport.date, after.data.pilotReport.doneCount, after.data.pilotReport.pendingCount],
+      ['2026-12-09', 1, 0]);
+    page.onUnload();
+    f.setTime(f.siteRecord.endsAtMs);
+    const frozen = structuredClone(f.db.data);
+    const verify = await f.recordPage(await f.schedulePage(worker), true);
+    assert.equal(verify.requestId, current.requestId);
+    const beforeCalls = f.calls.length, beforeUploads = f.storage.uploadCalls.length;
+    await verify.submit();
+    assert.equal(verify.completed, true, verify.data.submitError);
+    assert.deepEqual(f.calls.slice(beforeCalls).map(row => row.data.action), ['pilot:getSiteRecordReceipt']);
+    assert.equal(f.storage.uploadCalls.length, beforeUploads);
+    assert.deepEqual(f.db.data, frozen);
+    const replay = await f.call(worker, 'pilot:publishSiteRecord', { ...current.publishPayload, projectId });
+    assert.deepEqual([replay.recordId, replay.readOnly], [second._id, true]);
+
+    const { mainFromZip } = require('./team-trial-zip-fixture.cjs');
+    const runtimeEnv = process.env.TCB_ENV;
+    process.env.TCB_ENV = TARGET_ENV;
+    t.after(() => { if (runtimeEnv === undefined) delete process.env.TCB_ENV; else process.env.TCB_ENV = runtimeEnv; });
+    const reader = mainFromZip(process.env.TEAM_TRIAL_DAILY_PHOTO_READ_ZIP, {
+      init() {}, database: () => f.db, getWXContext: f.wxContext,
+      async getTempFileURL({ fileList }) {
+        return { fileList: await Promise.all(fileList.map(async ({ fileID, maxAge }) => {
+          const link = await f.storage.createTempURL({ fileID, maxAgeSeconds: maxAge });
+          return { fileID, status: 0, tempFileURL: link.url };
+        })) };
+      }
+    });
+    const port = wx.cloud.callFunction;
+    wx.cloud.callFunction = async args => {
+      assert.equal(args.name, 'memberAccess');
+      return { result: await reader(args.data) };
+    };
+    f.useCandidate(process.env.TEAM_TRIAL_DAILY_PHOTO_READ_CANDIDATE);
+    const readPage = await f.schedulePage(manager);
+    const expectedLinks = [];
+    for (const date of ['2026-12-08', '2026-12-09']) {
+      await readPage.changePilotRecordDate({ detail: { value: date } });
+      const [record] = rows.filter(row => row.date === date);
+      assert.deepEqual(Array.from(readPage.data.pilotRecords, row => row.id), [record._id]);
+      for (const photo of record.media) {
+        expectedLinks.push(photo.finalFileID);
+        await readPage.openPilotRecordMedia({ currentTarget: { dataset: { recordId: record._id, mediaId: photo.id } } });
+      }
+    }
+    wx.cloud.callFunction = port;
+    assert.deepEqual(f.storage.tempCalls.map(link => link.fileID), expectedLinks);
+    assert.equal(f.ui.filter(item => item.type === 'preview').length, 6);
+    assert.deepEqual(f.db.data, frozen);
+    t.diagnostic(JSON.stringify({ check: '第二工作日', days: rows.map(row => ({ id: row._id, date: row.date,
+      media: row.media.map(item => ({ id: item.id, sha256: item.contentSha256 })) })), newCounts: [1, 3, 1, 1],
+      dayTwoTrades: ['pending', 'updated'], oldDayReceiptReads: 1, receiptReads: 1, readOnlyPreviews: 6, dayOnePreserved: true }));
+  });
+
+  if (process.env.TEAM_TRIAL_DAILY_PHOTO_CANDIDATE) test('按日受控三图：并发占用、资格变更和原许可到期不新增收件', async t => {
+    const f = await pilotOpening(t, ['2026-12-10'], true);
+    f.siteRecord.dailyPhotos = true;
+    f.siteRecord.date = '2026-12-09';
+    f.setTime(start + 86400000);
+    f.siteRecord.endsAtMs = start + 86400000 + 4 * 3600000;
+    const declared = { mediaType: 'image', contentType: 'image/jpeg', bytes: 8,
+      capturedAt: '2026-12-09 10:00:00', durationSeconds: 0 };
+    const bytes = Buffer.alloc(8, 65);
+    const base = { projectId, scheduleId: f.planned.scheduleId, scheduleVersion: 1, trade: '拆改',
+      businessDate: '2026-12-09', photoSlot: 0, photoDigest: sha256(bytes), declared };
+    const ids = ['synthetic-race-a', 'synthetic-race-b'];
+    const prepare = (requestId, other = {}) => f.call(worker, 'pilot:prepareSiteMediaUpload', { ...base, requestId, ...other });
+    await assert.rejects(prepare(ids[0], { photoSlot: 1 }), { code: 'BAD_INPUT' });
+    const raced = await Promise.allSettled(ids.map(id => prepare(id)));
+    assert.equal(raced.filter(value => value.status === 'fulfilled').length, 1);
+    const winnerIndex = raced.findIndex(value => value.status === 'fulfilled');
+    const winning = raced[winnerIndex].value;
+    const winner = ids[winnerIndex], loser = ids[1 - winnerIndex];
+    assert.equal((await prepare(winner)).uploadId, winning.uploadId);
+    await assert.rejects(prepare(loser), { code: 'BAD_INPUT' });
+    await assert.rejects(prepare(loser, { photoSlot: 1 }), { code: 'BAD_INPUT' });
+    await assert.rejects(prepare(winner, { projectId: 'p_' + '8'.repeat(32) }), { code: 'NO_ACCESS' });
+    await assert.rejects(prepare(winner, { businessDate: '2026-12-08' }), { code: 'SCHEDULE_NOT_ACTIVE_TODAY' });
+
+    const receipt = { ...base, requestId: winner, uploadId: winning.uploadId, photoBase64: bytes.toString('base64') };
+    const receive = () => f.call(worker, 'pilot:receiveSiteRecordPhoto', receipt);
+    const key = Object.keys(f.db.data.project_members).find(id => f.db.data.project_members[id].userId === wxUser(worker));
+    const member = structuredClone(f.db.data.project_members[key]);
+    f.db.data.project_members[key].status = 'left';
+    await assert.rejects(receive(), { code: 'NO_ACCESS' });
+    f.db.data.project_members[key] = member;
+    const schedule = f.db.data.schedules[f.planned.scheduleId];
+    schedule.workerUserId = wxUser(manager);
+    await assert.rejects(receive(), { code: 'NO_ACCESS' });
+    schedule.workerUserId = wxUser(worker);
+    f.db.beforeWork = async () => {
+      f.db.beforeWork = null;
+      f.setTime(f.siteRecord.endsAtMs);
+    };
+    await assert.rejects(receive(), { code: 'SITE_RECORD_NOT_WRITABLE' });
+    assert.equal(f.storage.uploadCalls.length, 0);
+    assert.equal(f.db.data.media_assets[winning.uploadId].photoDelivery, 'prepared');
+    f.siteRecord.date = '2026-12-10';
+    f.siteRecord.endsAtMs += 86400000;
+    f.setTime(start + 2 * 86400000);
+    await assert.rejects(receive(), { code: 'SCHEDULE_NOT_ACTIVE_TODAY' });
+    await assert.rejects(prepare(winner, { businessDate: '2026-12-10' }), { code: 'SCHEDULE_NOT_ACTIVE_TODAY' });
+    assert.deepEqual([Object.keys(f.db.data.media_assets).length, f.storage.uploadCalls.length,
+      Object.keys(f.db.data.site_records || {}).length], [1, 0, 0]);
+    t.diagnostic(JSON.stringify({ check: '并发与保护', acceptedRequests: 1, distinctRequestDenied: true,
+      ownerAndMembershipChangeDenied: true, cutoffAndOldPermitDenied: true, restDayDenied: true,
+      preparedRows: 1, receipts: 0, uploads: 0, records: 0 }));
+  });
+
+  if (process.env.TEAM_TRIAL_PHOTO_CANDIDATE) test('受控三图：手机直传关闭时师傅发布，停写后管家重进逐图查看', async t => {
+    const f = await pilotOpening(t, [], true);
+    wx.arrayBufferToBase64 = bytes => Buffer.from(bytes).toString('base64');
+    let direct = 0;
+    wx.cloud.uploadFile = async () => { direct++; throw Error('direct upload denied'); };
+    let page = await f.recordPage(await f.schedulePage(worker));
+    for (let i = 0; i < 3; i++) f.queueFile({ contentByte: 65 + i });
+    await fillAndCapture(page, 'image', 3);
+    page.setData({ location: '全屋', note: '本地三图开工核对' });
+    const requestId = page.requestId;
+    const call = wx.cloud.callFunction;
+    wx.cloud.callFunction = args => {
+      if (args.data.action === 'pilot:prepareSiteMediaUpload' && args.data.photoSlot === 1) {
+        throw Error('network interruption before second permit');
+      }
+      return call(args);
+    };
+    await page.submit();
+    assert.equal(f.storage.uploadCalls.length, 1);
+    wx.cloud.callFunction = call;
+    page.onUnload();
+    page = await f.recordPage(await f.schedulePage(worker));
+    assert.equal(page.requestId, requestId);
+    f.dropPublishOnce();
+    await page.submit();
+    assert.equal(page.data.draftLocked, true, page.data.submitError);
+    page.onUnload();
+    f.siteRecord.writeEnabled = false;
+    const review = await f.recordPage(await f.schedulePage(worker), true);
+    await review.submit();
+    assert.equal(review.completed, true, review.data.submitError);
+    assert.equal(f.calls.filter(e => e.data.action === 'pilot:publishSiteRecord').length, 1);
+    assert.equal(f.calls.filter(e => e.data.action === 'pilot:getSiteRecordReceipt').length, 1);
+    const records = Object.values(f.db.data.site_records);
+    assert.equal(records.length, 1);
+    const [row] = records;
+    assert.equal(row.location, '全屋');
+    assert.equal(row.note, '本地三图开工核对');
+    assert.equal(row.scheduleSnapshot.scheduleId, f.planned.scheduleId);
+    assert.equal(row.requestId, requestId);
+    assert.equal(row.media.length, 3);
+    for (const [i, media] of row.media.entries()) assert.equal(media.contentSha256, sha256(Buffer.alloc(media.bytes, 65 + i)));
+    assert.equal(Object.keys(f.db.data.site_record_receipts).length, 1);
+    assert.equal(Object.values(f.db.data.audit_events).filter(e => e.action === 'publishSiteRecord').length, 1);
+    assert.equal(direct, 0);
+    assert.equal(f.storage.uploadCalls.length, 3);
+    f.siteRecord.writeEnabled = false;
+    const view = await f.schedulePage(manager);
+    assert.equal(view.data.pilotRecords[0].id, row._id);
+    assert.equal(view.data.pilotReport.doneCount, 1);
+    for (const media of row.media) await view.openPilotRecordMedia({ currentTarget: { dataset: { recordId: row._id, mediaId: media.id } } });
+    assert.equal(f.storage.tempCalls.length, 3);
+  });
+
+  if (process.env.TEAM_TRIAL_PHOTO_CANDIDATE) test('受控三图：同槽复用、越界拒绝和到期拒收', async t => {
+    const f = await pilotOpening(t, [], true);
+    const body = { projectId, scheduleId: f.planned.scheduleId, scheduleVersion: 1, trade: '拆改',
+      requestId: 'sample-first', photoSlot: 0, photoDigest: sha256(Buffer.alloc(8, 65)),
+      declared: { mediaType: 'image', contentType: 'image/jpeg', bytes: 8, capturedAt: '2026-12-08 10:00:00', durationSeconds: 0 } };
+    const prepare = values => f.call(worker, 'pilot:prepareSiteMediaUpload', { ...body, ...values });
+    const a = await prepare({});
+    assert.equal((await prepare({})).uploadId, a.uploadId);
+    for (const values of [{ requestId: 'sample-other' }, { photoSlot: 3 }, { photoDigest: '0'.repeat(64) }]) {
+      await assert.rejects(prepare(values));
+    }
+    const receive = (who, values) => f.call(who, 'pilot:receiveSiteRecordPhoto', { ...body, uploadId: a.uploadId,
+      photoBase64: Buffer.alloc(8, 65).toString('base64'), ...values });
+    await assert.rejects(receive(manager, {}));
+    await assert.rejects(receive(worker, { projectId: 'p_2' }));
+    await assert.rejects(receive(worker, { photoBase64: Buffer.alloc(8, 66).toString('base64') }));
+    f.setTime(f.siteRecord.endsAtMs);
+    await assert.rejects(receive(worker, {}));
+    assert.equal(Object.keys(f.db.data.media_assets).length, 1);
+    assert.equal(f.storage.uploadCalls.length, 0);
+    assert.equal(Object.keys(f.db.data.site_records || {}).length, 0);
+  });
+
+  if (process.env.TEAM_TRIAL_PHOTO_CANDIDATE) test('受控三图：第二张回包未知时重进保留原笔和文件，不重复收件', async t => {
+    const f = await pilotOpening(t, [], true);
+    wx.arrayBufferToBase64 = bytes => Buffer.from(bytes).toString('base64');
+    wx.cloud.uploadFile = async () => assert.fail('不应直传');
+    let page = await f.recordPage(await f.schedulePage(worker));
+    const other = await f.recordPage(await f.schedulePage(worker));
+    assert.notEqual(other.requestId, page.requestId);
+    for (let i = 0; i < 3; i++) f.queueFile({ contentByte: 80 + i });
+    await fillAndCapture(other, 'image', 3);
+    for (let i = 0; i < 3; i++) f.queueFile({ contentByte: 65 + i });
+    await fillAndCapture(page, 'image', 3);
+    const requestId = page.requestId;
+    const call = wx.cloud.callFunction;
+    let receives = 0;
+    wx.cloud.callFunction = async args => {
+      const result = await call(args);
+      if (args.data.action === 'pilot:receiveSiteRecordPhoto' && ++receives === 2) throw Error('network timeout');
+      return result;
+    };
+    await page.submit();
+    assert.equal(receives, 2);
+    const frozen = f.drafts.get(DRAFT_KEY);
+    const original = JSON.parse(frozen);
+    assert.deepEqual(original.uploads.map(row => row.status), ['confirmed', 'upload_unknown']);
+    const calls = f.calls.length;
+    await other.submit();
+    assert.match(other.data.submitError, /原编号/);
+    assert.equal(f.drafts.get(DRAFT_KEY), frozen);
+    assert.equal(f.calls.length, calls);
+    other.onUnload();
+    page.onUnload();
+    page = await f.recordPage(await f.schedulePage(worker));
+    assert.equal(page.requestId, requestId);
+    assert.equal(page.data.media.length, 3);
+    assert.deepEqual(Array.from(page.data.media, item => item.path), original.media.map(item => item.path));
+    assert.deepEqual(Array.from(page.data.uploads, item => item.status), ['confirmed', 'upload_unknown']);
+    await page.submit();
+    assert.equal(receives, 2);
+    assert.equal(f.storage.uploadCalls.length, 2);
+    assert.equal(f.calls.filter(e => e.data.action === 'pilot:publishSiteRecord').length, 0);
+  });
+
+  for (const video of [false, true]) test('试点开工日制品：' + (video ? '一段视频并核对原号' : '三图中断续交和管家回看'), async t => {
+    const f = await pilotOpening(t);
+    const before = await f.schedulePage(manager);
+    assert.deepEqual([before.data.pilotReport.doneCount, before.data.pilotReport.pendingCount, before.data.pilotRecords.length], [0, 1, 0]);
+    const plan = await f.schedulePage(worker);
+    assert.equal(plan.data.recordEntry, true, plan.data.error);
+    let page = await f.recordPage(plan);
+    assert.deepEqual([page.data.schedule.id, page.data.schedule.content, page.data.schedule.expected, page.data.today],
+      [f.planned.scheduleId, '全屋墙体拆改', '2026-12-10', '2026-12-08']);
+    const requestId = page.requestId;
+    const count = video ? 1 : 3;
+    for (let i = 0; i < count; i++) f.queueFile({ contentByte: 65 + i });
+    await fillAndCapture(page, video ? 'video' : 'image', count);
+    page.setData({ location: '全屋', note: '合成演练：已完成当日拆改进展记录' });
+    if (!video) {
+      const deliver = wx.cloud.callFunction;
+      let prepareAttempts = 0;
+      wx.cloud.callFunction = async args => {
+        if (args.data.action === 'pilot:prepareSiteMediaUpload' && ++prepareAttempts === 2) {
+          throw new Error('synthetic network interruption before second photo permit');
+        }
+        return deliver(args);
+      };
+      await page.submit(); await wait(70);
+      wx.cloud.callFunction = deliver;
+      assert.equal(Object.keys(f.db.data.site_records || {}).length, 0);
+      assert.equal(f.storage.uploadCalls.length, 1);
+      const first = f.storage.uploadCalls[0].cloudPath;
+      page.onUnload(); page = await f.recordPage(await f.schedulePage(worker));
+      assert.equal(page.requestId, requestId);
+      f.dropPublishOnce(); await page.submit(); await wait(70);
+      assert.equal(page.data.draftLocked, true, page.data.submitError);
+      page.onUnload(); page = await f.recordPage(await f.schedulePage(worker));
+      assert.equal(page.requestId, requestId);
+      await page.submit(); await wait(70);
+      assert.equal(f.storage.uploadCalls.filter(call => call.cloudPath === first).length, 1);
+    } else { await page.submit(); await wait(70); }
+    assert.equal(page.completed, true, page.data.submitError);
+    const [row] = Object.values(f.db.data.site_records);
+    const saved = f.calls.filter(call => call.data.action === 'pilot:publishSiteRecord');
+    assert.equal(saved.length, video ? 1 : 2);
+    assert.ok(saved.every(call => call.data.requestId === requestId));
+    const replay = await f.call(worker, saved[0].data.action, saved[0].data);
+    assert.deepEqual([replay.recordId, replay.recovered], [row._id, true]);
+    assert.equal(Object.values(f.db.data.site_records).length, 1);
+    assert.equal(Object.values(f.db.data.site_record_receipts).length, 1);
+    assert.equal(Object.values(f.db.data.audit_events).filter(row => row.action === 'publishSiteRecord').length, 1);
+    assert.equal(row.requestId, requestId);
+    assert.deepEqual([row.authorUserId, row.date, row.location, row.note, row.scheduleSnapshot.scheduleId, row.scheduleSnapshot.version],
+      [wxUser(worker), '2026-12-08', '全屋', '合成演练：已完成当日拆改进展记录', f.planned.scheduleId, 1]);
+    assert.equal(row.media.length, count);
+    for (const [i, media] of row.media.entries()) {
+      const asset = f.db.data.media_assets[media.id];
+      assert.equal(asset.recordId, row._id);
+      assert.equal(media.contentSha256, sha256(Buffer.alloc(media.bytes, 65 + i)));
+    }
+    f.siteRecord.writeEnabled = false;
+    const view = await f.schedulePage(manager);
+    assert.deepEqual([view.data.pilotReport.doneCount, view.data.pilotReport.pendingCount, view.data.pilotRecords[0].id], [1, 0, row._id]);
+    assert.deepEqual(Array.from(view.data.pilotReport.trades, ({ trade, state }) => [trade, state]), [['拆改', 'updated']]);
+    for (const media of row.media) await view.openPilotRecordMedia({ currentTarget: { dataset: { recordId: row._id, mediaId: media.id } } });
+    assert.equal(f.storage.tempCalls.length, count);
+    if (video) assert.ok(view.data.playingRecordMedia);
+    else assert.equal(f.ui.filter(item => item.type === 'preview').length, 3);
+    assert.deepEqual(['scheduleWriteMode', 'siteRecordWriteMode', 'issueWriteMode', 'stageAcceptanceWriteMode'].map(key => f.project()[key]), Array(4).fill('maintenance'));
+    t.diagnostic(JSON.stringify({ projectId, scheduleId: f.planned.scheduleId, recordId: row._id, requestId,
+      version: 1, publishCalls: saved.length, uploadAttempts: f.storage.uploadCalls.length, bound: count, links: count, todayUpdated: 1 }));
+  });
+
+  test('试点开工日制品：上传投递结果未知时，同页和重进保留原件且零重传', async t => {
+    const f = await pilotOpening(t);
+    const page = await f.recordPage(await f.schedulePage(worker));
+    await fillAndCapture(page, 'image', 3);
+    f.storage.failUploadAt = 1;
+    await page.submit(); await wait(70);
+    const draft = JSON.parse(f.drafts.get(DRAFT_KEY));
+    assert.deepEqual(draft.uploads.map(item => item.status), ['confirmed', 'upload_unknown']);
+    f.storage.failUploadAt = -1;
+    await page.submit(); await wait(70);
+    page.onUnload();
+    const reopened = await f.recordPage(await f.schedulePage(worker));
+    assert.equal(reopened.requestId, draft.requestId);
+    await reopened.submit(); await wait(70);
+    assert.match(reopened.data.submitError, /上传结果仍未知/);
+    const held = JSON.parse(f.drafts.get(DRAFT_KEY));
+    assert.deepEqual(held.uploads, draft.uploads);
+    assert.equal(f.storage.uploadCalls.length, 2);
+    assert.equal(Object.keys(f.db.data.site_records || {}).length, 0);
+    assert.equal(f.calls.filter(call => call.data.action === 'pilot:publishSiteRecord').length, 0);
+  });
+
+  test('日常回看对照：次日两人读取昨天三图，今日待更新，隔离其他项目与退册成员', async t => {
+    const f = await pilotOpening(t);
+    const page = await f.recordPage(await f.schedulePage(worker));
+    for (let i = 0; i < 3; i++) f.queueFile({ contentByte: 65 + i });
+    await fillAndCapture(page, 'image', 3);
+    await page.submit();
+    assert.equal(page.completed, true, page.data.submitError);
+    const [record] = Object.values(f.db.data.site_records);
+    f.siteRecord.writeEnabled = false;
+    f.setTime(Date.parse('2026-12-08T16:00:00Z')); // 北京时间 12 月 9 日零点
+    const before = structuredClone(f.db.data);
+    for (const who of [manager, worker]) {
+      const view = await f.schedulePage(who);
+      assert.deepEqual(Array.from(view.data.pilotRecords, r => [r.id, r.date]), [[record._id, '2026-12-08']]);
+      if (who === manager) {
+        assert.equal(view.data.pilotReport.date, '2026-12-09');
+        assert.deepEqual(Array.from(view.data.pilotReport.trades, r => [r.trade, r.state]), [['拆改', 'pending']]);
+      }
+      const previews = f.ui.filter(e => e.type === 'preview').length;
+      for (const media of record.media) await view.openPilotRecordMedia({ currentTarget: { dataset: { recordId: record._id, mediaId: media.id } } });
+      assert.equal(f.ui.filter(e => e.type === 'preview').length - previews, 3);
+    }
+    assert.deepEqual(f.db.data, before);
+    const outsider = 'synthetic-other-site-worker';
+    await f.membershipService.execute({ action: 'identify' }, { APPID, OPENID: outsider, ENV: TARGET_ENV });
+    const member = Object.values(f.db.data.project_members).find(r => r.projectId === projectId && r.userId === wxUser(worker));
+    const otherId = 'p_' + '5'.repeat(32);
+    f.db.data.projects[otherId] = { ...f.project(), _id: otherId };
+    const otherMemberId = 'm_' + sha256(Buffer.from(otherId + ':' + wxUser(outsider))).slice(0, 40);
+    f.db.data.project_members[otherMemberId] = { ...member, _id: otherMemberId, projectId: otherId, userId: wxUser(outsider) };
+    for (const who of [outsider, worker]) {
+      if (who === worker) member.status = 'left';
+      const links = f.storage.tempCalls.length;
+      for (const action of ['listSiteRecords', 'getSiteRecordMediaAccess']) {
+        await assert.rejects(f.call(who, 'pilot:' + action, { projectId, recordId: record._id, mediaId: record.media[0].id }),
+          { code: 'NO_ACCESS' }, who + ' ' + action);
+      }
+      assert.equal(f.storage.tempCalls.length, links);
+    }
+  });
+
+  async function publishWithLostReceipt(f) {
+    const page = await f.recordPage(await f.schedulePage(worker));
+    await fillAndCapture(page, 'video', 1);
+    f.dropPublishOnce();
+    await page.submit();
+    assert.equal(page.data.draftLocked, true);
+    page.onUnload();
+    return JSON.parse(f.drafts.get(DRAFT_KEY));
+  }
+
+  for (const close of ['停写', '恰到截止']) test('开工日返修：已写丢回执后' + close + '从排工卡只读核对', async t => {
+    const f = await pilotOpening(t);
+    const original = await publishWithLostReceipt(f);
+    if (close === '停写') f.siteRecord.writeEnabled = false;
+    else f.setTime(f.siteRecord.endsAtMs);
+    const plan = await f.schedulePage(worker);
+    assert.deepEqual([plan.data.recordEntry, plan.data.recordReview, plan.data.pilotRecords.length], [false, true, 1]);
+    const planWxml = fs.readFileSync(path.join(candidateRoot, 'pages/schedule/schedule.wxml'), 'utf8');
+    assert.match(planWxml, /wx:if="{{recordReview}}"[^>]*data-review="1"[^>]*bindtap="openPilotRecord"/);
+    const recordWxml = fs.readFileSync(path.join(candidateRoot, 'pages/record/record.wxml'), 'utf8');
+    assert.match(recordWxml, /reviewOnly \? '核对发布回执'/);
+    const page = await f.recordPage(plan, true);
+    assert.deepEqual([page.data.reviewOnly, page.data.requestId, page.data.location, page.data.note],
+      [true, original.requestId, original.publishPayload.location, original.publishPayload.note]);
+    const beforeDb = structuredClone(f.db.data);
+    const before = { calls: f.calls.length, uploads: f.storage.uploadCalls.length, versions: f.storage.versionCounter };
+    await page.submit();
+    const end = JSON.parse(f.drafts.get(DRAFT_KEY));
+    const reads = f.calls.slice(before.calls);
+    assert.deepEqual(reads.map(call => call.data.action), ['pilot:getSiteRecordReceipt']);
+    const { action, projectId: pid, expectedActorUserId, ...frozen } = reads[0].data;
+    assert.deepEqual([pid, expectedActorUserId, frozen], [projectId, wxUser(worker), original.publishPayload]);
+    assert.equal(page.completed, true, page.data.submitError);
+    assert.deepEqual([end.requestId, end.state], [original.requestId, 'published']);
+    assert.deepEqual(f.db.data, beforeDb);
+    assert.deepEqual([f.storage.uploadCalls.length, f.storage.versionCounter], [before.uploads, before.versions]);
+    const counts = [Object.keys(f.db.data.site_records).length, Object.keys(f.db.data.site_record_receipts).length,
+      Object.values(f.db.data.audit_events).filter(row => row.action === 'publishSiteRecord').length];
+    assert.deepEqual(counts, [1, 1, 1]);
+    assert.equal((await f.schedulePage(worker)).data.recordReview, false);
+    t.diagnostic(JSON.stringify({ evidence: close, navigation: 1, receiptReads: reads.length, requestId: original.requestId,
+      recordId: plan.data.pilotRecords[0].id, counts, uploadsAdded: 0, solidificationsAdded: 0, businessWritesAdded: 0,
+      localState: end.state }));
+  });
+
+  test('开工日返修：回执缺失或不可信、换账号及退册均保留原笔', async t => {
+    const f = await pilotOpening(t);
+    const original = await publishWithLostReceipt(f);
+    const raw = f.drafts.get(DRAFT_KEY);
+    f.siteRecord.writeEnabled = false;
+    const plan = await f.schedulePage(worker);
+    const page = await f.recordPage(plan, true);
+    const before = f.calls.length;
+    const [key, receipt] = Object.entries(f.db.data.site_record_receipts)[0];
+    const beforeDb = structuredClone(f.db.data);
+    delete f.db.data.site_record_receipts[key];
+    await page.submit();
+    assert.equal(f.drafts.get(DRAFT_KEY), raw);
+    f.db.data.site_record_receipts[key] = receipt;
+
+    const transport = wx.cloud.callFunction;
+    wx.cloud.callFunction = async request => {
+      const reply = await transport(request);
+      assert.equal(reply.result.ok, true);
+      return { result: { ...reply.result, requestId: 'synthetic-mismatched-receipt' } };
+    };
+    await page.submit();
+    wx.cloud.callFunction = transport;
+    assert.equal(f.drafts.get(DRAFT_KEY), raw);
+    await assert.rejects(f.call(worker, 'pilot:getSiteRecordReceipt', { ...original.publishPayload,
+      projectId, expectedActorUserId: wxUser(worker), note: 'synthetic changed content' }),
+    { code: 'REQUEST_ID_REUSED_DIFFERENT_PAYLOAD' });
+    const otherPlan = await f.schedulePage(manager);
+    assert.equal(otherPlan.data.recordReview, false);
+    const route = new URL('/pages/record/record?mode=site&review=1&projectId=' + projectId +
+      '&scheduleId=' + original.scheduleId, 'https://synthetic.local');
+    assert.equal((await f.loadRecord(route)).data.project, null);
+    await page.submit();
+    assert.equal(f.drafts.get(DRAFT_KEY), raw);
+    const member = Object.values(f.db.data.project_members).find(row => row.projectId === projectId && row.userId === wxUser(worker));
+    member.status = 'left';
+    f.setOpenid(worker);
+    assert.equal((await f.loadRecord(route)).data.project, null);
+    await page.submit();
+    assert.equal(f.drafts.get(DRAFT_KEY), raw);
+    member.status = 'active';
+    const writes = f.calls.slice(before).filter(call => /prepareSiteMediaUpload|confirmSiteMediaUpload|publishSiteRecord/.test(call.data.action));
+    assert.equal(writes.length, 0);
+    assert.deepEqual(f.db.data, beforeDb);
+    assert.equal(f.storage.uploadCalls.length, 1);
+    t.diagnostic(JSON.stringify({ evidence: '保留原笔', missing: true, malformed: true, changedPayloadRejected: true,
+      switchedAccount: true, membershipRevoked: true, originalDraftUnchanged: true, writeCallsAdded: writes.length }));
+  });
+
+  test('开工日返修：声明专项后无效配置禁止准入写入，原准入和合法专项只读可用', async t => {
+    const f = await pilotOpening(t);
+    const outsider = 'openid-synthetic-config-outsider';
+    const ctx = who => ({ APPID, OPENID: who, ENV: TARGET_ENV });
+    const snapshot = () => structuredClone(f.db.data);
+    const valid = { ...f.siteRecord, writeEnabled: false };
+    const variants = [null, {}, { ...valid, enabled: false }, { ...valid, date: '12/08' },
+      { ...valid, date: '2026-02-30' }, { ...valid, endsAtMs: undefined }, { ...valid, writeEnabled: undefined }];
+    for (const siteRecord of variants) {
+      const prior = snapshot();
+      const service = createService(f.db, { envId: TARGET_ENV, siteMediaConfig: { ...f.mediaConfig,
+        pilotAdmission: { ...f.mediaConfig.pilotAdmission, siteRecord } } });
+      const run = (who, action, body) => service.execute({ action, ...body }, ctx(who));
+      await assert.rejects(run(outsider, 'pilot:identify'), { code: 'IDENTITY_UNAVAILABLE' });
+      await assert.rejects(run(outsider, 'identify'), { code: 'NO_ACCESS' });
+      for (const action of ['requestBindingNumber', 'createInvitation', 'approveInvitation', 'getFirstSchedule', 'listSiteRecords']) {
+        await assert.rejects(run(manager, 'pilot:' + action, { projectId, expectedActor: wxUser(manager) }), { code: 'ENTRY_DISABLED' });
+      }
+      assert.ok((await run(manager, 'pilot:listMyProjects')).projects.some(row => row.id === projectId));
+      assert.deepEqual(snapshot(), prior);
+    }
+    const memberCall = (who, action, body = {}) => f.membershipService.execute({ action: 'pilot:' + action,
+      expectedActor: wxUser(who), ...body }, ctx(who));
+    const ordinary = await memberCall(outsider, 'identify');
+    assert.equal(ordinary.actorUserId, wxUser(outsider));
+    assert.equal((await memberCall(manager, 'getMembers', { projectId })).members.length, 3);
+    f.siteRecord.writeEnabled = false;
+    // 内存 SDK 首次查询会创建空容器，预建以便比较数据库行。
+    f.db.data.site_records = {};
+    const prior = snapshot();
+    const plan = await f.schedulePage(worker);
+    assert.deepEqual([plan.data.recordReadable, plan.data.recordEntry, plan.data.recordListState], [true, false, 'loaded']);
+    assert.deepEqual(snapshot(), prior);
+    t.diagnostic(JSON.stringify({ evidence: '专项配置', invalidVariants: variants.length,
+      accountsAdded: 0, membersAdded: 0, auditsAdded: 0, ordinaryAdmission: true, validReadOnly: true }));
+  });
+
+  test('开工日返修：施工记录列表区分读取中、失败及成功空列表并隔离账号和项目', async t => {
+    const f = await pilotOpening(t);
+    const empty = await f.schedulePage(manager);
+    const wxml = fs.readFileSync(path.join(candidateRoot, 'pages/schedule/schedule.wxml'), 'utf8');
+    assert.match(wxml, /wx:if="{{recordListState === 'loading'}}"[^>]*>正在读取施工记录/);
+    assert.match(wxml, /wx:elif="{{recordListState === 'error'}}"[^>]*>{{recordListError}}/);
+    assert.match(wxml, /wx:elif="{{recordListState === 'loaded' && !pilotRecords.length}}"[^>]*>暂无施工记录/);
+    const emptyShown = page => page.data.recordReadable && page.data.recordListState === 'loaded' && !page.data.pilotRecords.length;
+    assert.equal(emptyShown(empty), true);
+    await publishWithLostReceipt(f);
+    const plan = await f.schedulePage(manager);
+    const [saved] = plan.data.pilotRecords;
+    assert.ok(saved);
+    const transport = wx.cloud.callFunction;
+    let signalRequest;
+    let rejectList;
+    const requested = new Promise(resolve => { signalRequest = resolve; });
+    wx.cloud.callFunction = args => args.data.action === 'pilot:listSiteRecords'
+      ? new Promise((resolve, reject) => { rejectList = reject; signalRequest(); }) : transport(args);
+    const reload = plan.initPilot();
+    await requested;
+    const waiting = [plan.data.recordListState, emptyShown(plan), plan.data.pilotRecords.length];
+    assert.deepEqual(waiting, ['loading', false, 0]);
+    rejectList(new Error('synthetic list timeout'));
+    await reload;
+    const failed = [plan.data.recordListState, emptyShown(plan), plan.data.pilotRecords.length];
+    assert.deepEqual(failed, ['error', false, 0]);
+    assert.match(plan.data.recordListError, /重新读取/);
+    wx.cloud.callFunction = transport;
+    await plan.initPilot();
+    assert.deepEqual([plan.data.recordListState, plan.data.pilotRecords.length, plan.data.pilotRecords[0].id],
+      ['loaded', 1, saved.id]);
+
+    const switched = [];
+    const mediaEvent = { currentTarget: { dataset: { recordId: saved.id, mediaId: saved.media[0].id } } };
+    for (const [who, expectedCode] of [[owner, 'PILOT_ACCOUNT_CHANGED'], ['synthetic-unregistered-review', 'IDENTITY_UNAVAILABLE']]) {
+      for (const phase of ['listSiteRecords', 'getTodayTradeReport']) {
+        await plan.openPilotRecordMedia(mediaEvent);
+        assert.ok(plan.data.playingRecordMedia);
+        let code;
+        wx.cloud.callFunction = async args => {
+          if (args.data.action !== 'pilot:' + phase) return transport(args);
+          f.setOpenid(who);
+          const reply = await transport(args);
+          code = reply.result.code;
+          return reply;
+        };
+        await plan.initPilot();
+        wx.cloud.callFunction = transport;
+        assert.equal(code, expectedCode);
+        const { project, pilotSchedule, recordReadable, recordEntry, recordReview, canManage, pilotReport,
+          playingRecordMedia, recordListState, pilotRecords, error, loading, saving, pendingRequest } = plan.data;
+        assert.deepEqual([project, pilotSchedule, recordReadable, recordEntry, recordReview, canManage, pilotReport,
+          playingRecordMedia, recordListState, pilotRecords.length, loading, saving, pendingRequest, plan.trusted],
+        [null, null, false, false, false, false, null, null, 'error', 0, false, false, null, null]);
+        assert.match(error, /账号.*重新读取/);
+        const callsBefore = f.calls.length;
+        const uiBefore = f.ui.length;
+        plan.openPilotRecord();
+        await plan.openPilotRecordMedia(mediaEvent);
+        const oldEntrancesAddedCalls = f.calls.length - callsBefore;
+        assert.deepEqual([oldEntrancesAddedCalls, f.ui.length - uiBefore], [0, 0]);
+        f.setOpenid(manager);
+        await plan.initPilot();
+        assert.deepEqual([plan.data.project.id, plan.data.pilotSchedule.id, plan.data.pilotRecords.length,
+          plan.data.pilotRecords[0].id, plan.data.pilotReport.doneCount], [projectId, f.planned.scheduleId, 1, saved.id, 1]);
+        switched.push({ phase, code, projectShown: !!project, scheduleShown: !!pilotSchedule, recordsShown: pilotRecords.length,
+          reportShown: !!pilotReport, playerShown: !!playingRecordMedia, oldEntrancesAddedCalls,
+          restoredRecordId: plan.data.pilotRecords[0].id, restoredDoneCount: plan.data.pilotReport.doneCount });
+      }
+    }
+    f.setOpenid(manager);
+    const other = f.openingPage('schedule/schedule.js');
+    other.onLoad({ mode: 'pilot', projectId: 'p_' + 'b'.repeat(32) });
+    await other.onShow();
+    assert.deepEqual([other.data.project, other.data.recordReadable, other.data.pilotRecords.length], [null, false, 0]);
+    t.diagnostic(JSON.stringify({ evidence: '管家列表', waiting, failed, successfulEmpty: true, recovered: 1,
+      recoveredRecordId: saved.id, switched,
+      otherProjectRecords: other.data.pilotRecords.length }));
+  });
+
+  test('开工日影像返修：身份失效清除视图，忽略迟到回包，超时可重试并恢复原账号', async t => {
+    const f = await pilotOpening(t);
+    await publishWithLostReceipt(f);
+    const plan = await f.schedulePage(manager);
+    const [saved] = plan.data.pilotRecords;
+    const mediaEvent = { currentTarget: { dataset: { recordId: saved.id, mediaId: saved.media[0].id } } };
+    const wxml = fs.readFileSync(path.join(candidateRoot, 'pages/schedule/schedule.wxml'), 'utf8');
+    assert.match(wxml, /wx:if="{{recordMediaError}}"[^>]*>{{recordMediaError}}/);
+    assert.match(wxml, /<video wx:if="{{playingRecordMedia}}" src="{{playingRecordMedia}}"/);
+    await plan.openPilotRecordMedia(mediaEvent);
+    const originalVideo = plan.data.playingRecordMedia;
+    assert.ok(originalVideo);
+    const transport = wx.cloud.callFunction;
+    wx.cloud.callFunction = async () => { throw Object.assign(new Error('synthetic media timeout'), { code: 'TIMEOUT' }); };
+    await plan.openPilotRecordMedia(mediaEvent);
+    assert.match(plan.data.recordMediaError, /再次点击查看/);
+    assert.deepEqual([plan.data.project.id, plan.data.pilotRecords[0].id, plan.data.playingRecordMedia],
+      [projectId, saved.id, originalVideo]);
+    wx.cloud.callFunction = transport;
+    const beforeRetry = f.storage.tempCalls.length;
+    await plan.openPilotRecordMedia(mediaEvent);
+    assert.equal(plan.data.recordMediaError, '');
+    const retryReads = f.storage.tempCalls.length - beforeRetry;
+    assert.equal(retryReads, 1);
+
+    let markAuthorized;
+    let releaseReply;
+    const authorized = new Promise(resolve => { markAuthorized = resolve; });
+    const deliverLate = new Promise(resolve => { releaseReply = resolve; });
+    wx.cloud.callFunction = async args => {
+      const reply = await transport(args);
+      markAuthorized(reply.result.ok);
+      await deliverLate;
+      return reply;
+    };
+    const late = plan.openPilotRecordMedia(mediaEvent);
+    assert.equal(await authorized, true);
+    let code;
+    wx.cloud.callFunction = async args => {
+      const reply = await transport(args);
+      code = reply.result.code;
+      return reply;
+    };
+    f.setOpenid('synthetic-unregistered-review');
+    const tempBeforeDenial = f.storage.tempCalls.length;
+    await plan.openPilotRecordMedia(mediaEvent);
+    assert.equal(code, 'IDENTITY_UNAVAILABLE');
+    const denialLinksAdded = f.storage.tempCalls.length - tempBeforeDenial;
+    assert.equal(denialLinksAdded, 0);
+    const view = () => {
+      const { project, pilotSchedule, pilotRecords, pilotReport, playingRecordMedia, recordReadable,
+        recordEntry, recordReview, canManage } = plan.data;
+      return [!!project, !!pilotSchedule, pilotRecords.length, !!pilotReport, !!playingRecordMedia,
+        recordReadable, recordEntry, recordReview, canManage];
+    };
+    const cleared = [false, false, 0, false, false, false, false, false, false];
+    assert.deepEqual(view(), cleared);
+    assert.equal(plan.trusted, null);
+    assert.match(plan.data.error, /账号.*重新读取/);
+    const beforeBlocked = f.calls.length;
+    await plan.openPilotRecordMedia(mediaEvent);
+    assert.equal(f.calls.length, beforeBlocked);
+    const uiBeforeLate = f.ui.length;
+    releaseReply();
+    await late;
+    const lateView = view();
+    const lateUiActions = f.ui.length - uiBeforeLate;
+    assert.deepEqual(lateView, cleared);
+    assert.equal(lateUiActions, 0);
+
+    wx.cloud.callFunction = transport;
+    f.setOpenid(manager);
+    await plan.initPilot();
+    assert.deepEqual([plan.data.project.id, plan.data.pilotSchedule.id, plan.data.pilotRecords.length,
+      plan.data.pilotRecords[0].id, plan.data.pilotReport.doneCount, plan.data.playingRecordMedia],
+    [projectId, f.planned.scheduleId, 1, saved.id, 1, null]);
+    await plan.openPilotRecordMedia(mediaEvent);
+    assert.ok(plan.data.playingRecordMedia);
+    t.diagnostic(JSON.stringify({ evidence: '影像身份失效', code, retryReads, denialLinksAdded,
+      lateView, lateUiActions, blockedCallsAdded: 0, restoredRecordId: saved.id,
+      restoredDoneCount: plan.data.pilotReport.doneCount, restoredPlayback: !!plan.data.playingRecordMedia }));
+  });
+
+  test('试点开工日制品：排期外、休息日、非成员和其他业务无记录写入', async t => {
+    const f = await pilotOpening(t, ['2026-12-08']);
+    const body = { projectId, scheduleId: f.planned.scheduleId, scheduleVersion: 1, requestId: 'synthetic-opening-blocked',
+      declared: { mediaType: 'image', contentType: 'image/jpeg', bytes: 2048, durationSeconds: 0, capturedAt: '2026-12-08 09:00:00' } };
+    assert.equal((await f.schedulePage(worker)).data.recordEntry, false);
+    await assert.rejects(f.call(worker, 'pilot:prepareSiteMediaUpload', body), { code: 'SCHEDULE_NOT_ACTIVE_TODAY' });
+    f.setTime(Date.parse('2026-12-07T02:00:00Z'));
+    assert.equal((await f.schedulePage(worker)).data.recordEntry, false);
+    await assert.rejects(f.call(worker, 'pilot:prepareSiteMediaUpload', body), { code: 'SCHEDULE_NOT_ACTIVE_TODAY' });
+    await f.membershipService.execute({ action: 'identify' }, { APPID, OPENID: 'openid-pilot-outsider', ENV: TARGET_ENV });
+    await assert.rejects(f.call('openid-pilot-outsider', 'pilot:getSiteRecordContext', { projectId }), { code: 'NO_ACCESS' });
+    await assert.rejects(f.call(worker, 'pilot:getSiteRecordContext', { projectId: 'p_' + 'b'.repeat(32) }), { code: 'NO_ACCESS' });
+    await assert.rejects(f.call(worker, 'pilot:createInvitation', { projectId }), { code: 'ENTRY_DISABLED' });
+    await assert.rejects(f.call(worker, 'pilot:saveDemolitionAcceptance', { projectId }), { code: 'ENTRY_DISABLED' });
+    await assert.rejects(f.call(worker, 'getSiteRecordContext', { projectId }), { code: 'NO_ACCESS' });
+    assert.deepEqual([f.storage.uploadCalls.length, Object.keys(f.db.data.site_records || {}).length,
+      Object.keys(f.db.data.site_record_receipts || {}).length, Object.keys(f.db.data.media_assets || {}).length], [0, 0, 0, 0]);
+  });
+}
+
 for (const variant of [{ type: 'image', count: 3, label: '3张照片' }, { type: 'video', count: 1, label: '1段视频' }]) {
   test(`正向：真实Page→客户端→服务→内存DB/存储替身，${variant.label} 全链发布并冻结安排快照`, async () => {
     const env = setup();
@@ -3577,7 +4529,7 @@ test('维护状态拒绝：已有 maintenance 与自身停写条件都拒绝发�
   assert.equal(Object.values(env.db.data.site_records || {}).length, 0);
 });
 
-test('草稿按可信账号隔离：他人不展示不覆盖、未知不换号、畸形阻断、临时路径失效提示补拍', async () => {
+test('草稿按可信账号隔离：各自保存、未知不换号、畸形阻断、临时路径失效提示补拍', async () => {
   const env = setup();
   const draft = require('../miniprogram/utils/site-record-draft');
   const declared = declaredFor('image');
@@ -3595,17 +4547,25 @@ test('草稿按可信账号隔离：他人不展示不覆盖、未知不换号�
       media: [{ uploadId: 'mu_1', fileID: `cloud://${TARGET_ENV}/site-records/p/x/mu_1.jpg`, declared }] },
     createdAt: NOW.toISOString(), updatedAt: NOW.toISOString()
   };
-  draft.save(record);
+  draft.save(record, 'synthetic-legacy-live');
   assert.equal(draft.read().state, 'ok');
   assert.equal(draft.matches(draft.read().record,
     { envId: TARGET_ENV, userId: 'u_other_full_id', projectId: 'p_synthetic' }), false);
   const reNumbered = snapshot => ({ ...snapshot,
     publishPayload: { ...snapshot.publishPayload, requestId: snapshot.requestId } });
-  assert.throws(() => draft.save(reNumbered({ ...record, userId: 'u_other_full_id', requestId: 'req-other' })),
-    error => error && error.code === 'DRAFT_FOREIGN');
+  const original = env.drafts.get(DRAFT_KEY);
+  const otherScope = { ...record, userId: 'u_other_full_id', requestId: 'req-other' };
+  assert.equal(draft.read(otherScope).state, 'none');
+  draft.save(reNumbered(otherScope));
+  assert.equal(draft.read(otherScope).record.requestId, 'req-other');
+  assert.equal(draft.read(record).record.requestId, 'req-draft');
+  assert.deepEqual(draft.read(record).record.live.map(item => item.token), ['synthetic-legacy-live']);
+  assert.equal(env.drafts.get(DRAFT_KEY), original);
   assert.throws(() => draft.save(reNumbered({ ...record, requestId: 'req-new-number' })),
     error => error && error.code === 'DRAFT_OCCUPIED');
-  assert.equal(draft.finish('req-other', { state: 'published' }), false);
+  assert.equal(draft.finish('req-other', { state: 'published' }, record), false);
+  assert.equal(draft.finish('req-other', { state: 'published' }, otherScope), true);
+  assert.equal(draft.read(otherScope).record.state, 'published');
   assert.equal(draft.finish('req-draft', { state: 'published' }), true);
   const paths = draft.checkPaths(draft.read().record);
   assert.deepEqual(paths.stale, ['m1'], '失效临时路径必须提示补拍');
@@ -10233,7 +11193,7 @@ async function openRecordPageAs(env, ids, openid) {
   return page;
 }
 
-test('R2-h 其他作用域不得覆盖共享解除槽：新笔被拦、标记原字节保留、零发送', async () => {
+test('R2-h 旧版未确认解除与其他账号、项目、环境的草稿共存', async () => {
   const env = setup(); const ids = await seed(env);
   const { saved } = await releasedPending(env, ids); // A：槽已空 + REMOVING 未确认
   const draftMod = require('../miniprogram/utils/site-record-draft');
@@ -10244,25 +11204,20 @@ test('R2-h 其他作用域不得覆盖共享解除槽：新笔被拦、标记原
   const calls = env.calls.length;
   const base = { ...saved, live: [] };
 
-  // 一、另一账号直接保存新笔 / 直接结束：都拒绝，且一个键都不写。
-  assert.throws(() => draftMod.save({ ...base, ...scopeB, requestId: 'site-req-synthetic-foreign' }),
-    error => error && error.code === 'DRAFT_RELEASE_FOREIGN_PENDING');
-  assert.equal(draftMod.finishLocal(scopeB, 'site-req-synthetic-foreign').code,
-    'DRAFT_RELEASE_FOREIGN_PENDING');
-  assert.equal(env.drafts.get(RUNTIME_KEY), runtimeBefore, '解除标记原字节不变');
-  assert.equal(env.drafts.get(ARCHIVE_KEY), archiveBefore, '归档不变');
-  assert.equal(env.drafts.has(DRAFT_KEY), false, '不得写入他人草稿');
-  assert.equal(env.calls.length, calls, '零云调用');
-
-  // 二、不同项目 / 不同环境的等价边界。
-  for (const [label, scope] of [['项目', { ...scopeA, projectId: 'p_synthetic_other_project' }],
+  for (const [label, scope] of [['账号', scopeB], ['项目', { ...scopeA, projectId: 'p_synthetic_other_project' }],
     ['环境', { ...scopeA, envId: 'cloud1-synthetic-other-env' }]]) {
-    assert.throws(() => draftMod.save({ ...base, ...scope, requestId: 'site-req-synthetic-other' }),
-      error => error && error.code === 'DRAFT_RELEASE_FOREIGN_PENDING', label);
+    assert.equal(draftMod.inspectFinish(scope, saved.requestId).code, 'DRAFT_NOT_FOUND');
+    const requestId = 'site-req-synthetic-' + label;
+    draftMod.save({ ...base, ...scope, requestId });
+    assert.equal(draftMod.read(scope).record.requestId, requestId);
+    assert.equal(draftMod.finishLocal(scope, requestId).ok, true);
     assert.equal(env.drafts.get(RUNTIME_KEY), runtimeBefore, label + '：标记原字节不变');
+    assert.equal(env.drafts.get(ARCHIVE_KEY), archiveBefore, label + '：原归档不变');
+    assert.equal(env.drafts.has(DRAFT_KEY), false, label + '：旧槽维持空');
   }
+  assert.equal(env.calls.length, calls, '本机操作零云调用');
 
-  // 三、真实页面链：另一名师傅提交新笔，零业务发送、零持久写。
+  // 另一名师傅从真实页面提交，旧式解除标记保持原状。
   const secondUserId = await addSecondWorker(env, ids);
   assert.notEqual(secondUserId, ids.workerUserId);
   const pageB = await openRecordPageAs(env, ids, 'openid-worker2');
@@ -10271,16 +11226,13 @@ test('R2-h 其他作用域不得覆盖共享解除槽：新笔被拦、标记原
   pageB.setData({ location: '厨房', note: '虚构测试：他人的新一笔' });
   for (let i = 0; i < 3; i++) { await pageB.capture({ currentTarget: { dataset: { type: 'image' } } }); await wait(5); }
   assert.equal(pageB.data.media.length, 3);
-  const beforeSubmit = env.calls.length;
   await pageB.submit();
   await wait(40);
-  assert.equal(env.calls.length, beforeSubmit, '页面新提交零业务发送');
-  assert.equal(pageB.completed, false);
-  assert.match(pageB.data.submitError, /另一账号或项目/);
-  assert.equal(env.drafts.has(DRAFT_KEY), false, '他人页面也不得写入草稿槽');
+  assert.equal(pageB.completed, true, pageB.data.submitError);
+  assert.equal(env.drafts.has(DRAFT_KEY), false, '他人页面使用独立槽');
   assert.equal(env.drafts.get(RUNTIME_KEY), runtimeBefore, '标记仍未被覆盖');
 
-  // 四、原作用域自己合法收尾后，新笔恢复正常。
+  // 原作用域仍可按原号确认并清理自己的完成标记。
   const done = draftMod.finishLocal(scopeA, saved.requestId);
   assert.equal(done.ok, true, '原作用域可以自己完成核对');
   assert.equal(runtimeOf(env).release.phase, 'RELEASED');
@@ -10289,24 +11241,6 @@ test('R2-h 其他作用域不得覆盖共享解除槽：新笔被拦、标记原
   assert.equal(runtimeOf(env).release, null, '本作用域新笔清掉自己的完成标记');
   assert.ok(env.drafts.get(DRAFT_KEY).includes('site-req-synthetic-new-a'));
 
-  // 五、R2-j：即使标记已由本实例核对完成，其他作用域在它被原作用域清掉前也不能新建。
-  // 旧期待「已完成他人标记不拦新笔」不成立——那份确认只活在本实例内存里，重建后会退回
-  // pending，而槽里已是新笔的草稿，双方都走不到现有清理/核对路径。
-  const env2 = setup(); const ids2 = await seed(env2);
-  const { saved: saved2 } = await releasedPending(env2, ids2);
-  const mod2 = require('../miniprogram/utils/site-record-draft');
-  const scopeA2 = { envId: TARGET_ENV, userId: ids2.workerUserId, projectId: ids2.projectId };
-  assert.equal(mod2.finishLocal(scopeA2, saved2.requestId).ok, true);
-  assert.equal(runtimeOf(env2).release.phase, 'RELEASED');
-  const runtimeDone = env2.drafts.get(RUNTIME_KEY);
-  const otherProject = { ...scopeA2, projectId: 'p_synthetic_other_project' };
-  assert.throws(() => mod2.save({ ...saved2, ...otherProject, requestId: 'req-other-project-new', live: [] }),
-    error => error && error.code === 'DRAFT_RELEASE_FOREIGN_PENDING');
-  assert.equal(env2.drafts.get(RUNTIME_KEY), runtimeDone, '不得转移或清除别人的完成事实');
-  assert.equal(env2.drafts.has(DRAFT_KEY), false, '他人也不得写入槽');
-  // 原作用域自己清掉之后才放行。
-  assert.equal(mod2.resolveReleased(scopeA2).cleaned, true);
-  assert.doesNotThrow(() => mod2.save({ ...saved2, ...otherProject, requestId: 'req-other-project-new', live: [] }));
 });
 
 test('R2-i 结束资格检查只读：加载、取消、他人作用域、错项目/环境、错编号零持久写', async () => {
@@ -10340,10 +11274,10 @@ test('R2-i 结束资格检查只读：加载、取消、他人作用域、错项
     assert.equal(draftMod.inspectFinish(scopeA, saved.requestId).ok, true, '一致形态仍可结束');
     assert.equal(draftMod.inspectFinish(scopeA, 'req-synthetic-other-number').code, 'DRAFT_REQUEST_MISMATCH');
     assert.equal(draftMod.inspectFinish({ ...scopeA, projectId: 'p_synthetic_other_project' },
-      saved.requestId).code, 'DRAFT_FOREIGN');
+      saved.requestId).code, 'DRAFT_NOT_FOUND');
     assert.equal(draftMod.inspectFinish({ ...scopeA, envId: 'cloud1-synthetic-other-env' },
-      saved.requestId).code, 'DRAFT_FOREIGN');
-    assert.equal(draftMod.inspectFinish(scopeB, saved.requestId).code, 'DRAFT_FOREIGN');
+      saved.requestId).code, 'DRAFT_NOT_FOUND');
+    assert.equal(draftMod.inspectFinish(scopeB, saved.requestId).code, 'DRAFT_NOT_FOUND');
     // 二、页面加载（按钮资格）与取消确认同样零写。
     page.onUnload();
     reloaded = await openRecordPage(env, ids);
@@ -10375,11 +11309,7 @@ test('R2-i 结束资格检查只读：加载、取消、他人作用域、错项
   assert.equal(runtimeOf(env).release.phase, 'RELEASED');
 });
 
-// ==================== 第30组：R2-j 已确认异作用域标记在清理前不放行新笔 ====================
-// 依据 docs/Codex复核-失败草稿返修1121565-20261115.md §2：
-// 「保留已确认的他人标记 + 放行新笔」在模块重建后会互相锁死，因此最小拒绝：
-// 原作用域通过现有清理路径成功清掉之前，异作用域新笔一律不放行。
-test('R2-j 已确认的异作用域标记在清理前不放行新笔：清理失败不放行，清理成功后重建仍可收尾', async () => {
+test('R2-j 旧版已确认标记清理失败时，本作用域仍受限，独立槽可在重建后结束', async () => {
   const env = setup(); const ids = await seed(env);
   const secondUserId = await addSecondWorker(env, ids);
   const draftMod = require('../miniprogram/utils/site-record-draft');
@@ -10399,21 +11329,7 @@ test('R2-j 已确认的异作用域标记在清理前不放行新笔：清理失
   const calls = env.calls.length;
   const base = { ...savedA, live: [] };
 
-  // 二、账号 / 项目 / 环境三种等价边界：标记未清理前都不放行新笔，标记原字节不变。
-  for (const [label, scope] of [['账号', scopeB],
-    ['项目', { ...scopeA, projectId: 'p_synthetic_other_project' }],
-    ['环境', { ...scopeA, envId: 'cloud1-synthetic-other-env' }]]) {
-    assert.throws(() => draftMod.save({ ...base, ...scope, requestId: `req-r2j-${label}` }),
-      error => error && error.code === 'DRAFT_RELEASE_FOREIGN_PENDING', label);
-    assert.equal(draftMod.finishLocal(scope, `req-r2j-${label}`).code,
-      'DRAFT_RELEASE_FOREIGN_PENDING', label + '：结束入口同样拒绝');
-    assert.equal(env.drafts.get(RUNTIME_KEY), runtimeDone, label + '：标记原字节不变');
-    assert.equal(env.drafts.get(ARCHIVE_KEY), archiveDone, label + '：归档不变');
-    assert.equal(env.drafts.has(DRAFT_KEY), false, label + '：不得写入槽');
-  }
-  assert.equal(env.calls.length, calls, '零业务发送');
-
-  // 三、原作用域的清理失败：不放行任何人（自己也不能带着旧标记开始新笔）。
+  // 原作用域无法清理时不能开始新笔，另一项目可使用独立槽。
   const set = global.wx.setStorageSync;
   global.wx.setStorageSync = (key, value) => {
     if (key === RUNTIME_KEY && JSON.parse(value).release === null) throw new Error('synthetic clear EIO');
@@ -10424,27 +11340,28 @@ test('R2-j 已确认的异作用域标记在清理前不放行新笔：清理失
     assert.equal(env.drafts.get(RUNTIME_KEY), runtimeDone, '清理失败时标记原字节不变');
     assert.throws(() => draftMod.save({ ...base, ...scopeA, requestId: 'req-r2j-self' }),
       error => error && error.code === 'DRAFT_RELEASE_CLEANUP_FAILED');
-    assert.throws(() => draftMod.save({ ...base, ...scopeB, requestId: 'req-r2j-foreign' }),
-      error => error && error.code === 'DRAFT_RELEASE_FOREIGN_PENDING');
+    const otherProject = { ...scopeA, projectId: 'p_synthetic_other_project' };
+    draftMod.save({ ...base, ...otherProject, requestId: 'req-r2j-foreign' });
+    assert.equal(draftMod.read(otherProject).record.requestId, 'req-r2j-foreign');
+    assert.equal(env.drafts.get(RUNTIME_KEY), runtimeDone);
+    assert.equal(env.drafts.get(ARCHIVE_KEY), archiveDone);
     assert.equal(env.calls.length, calls);
   } finally { global.wx.setStorageSync = set; }
 
-  // 四、原作用域用现有清理路径成功后，异作用域才可以新建。
-  assert.equal(draftMod.resolveReleased(scopeA).cleaned, true);
-  assert.equal(runtimeOf(env).release, null);
+  // 原作用域标记仍在，另一账号通过实际页面落入独立槽。
   const pageB = await openRecordPageAs(env, ids, 'openid-worker2');
   await fillAndCapture(pageB, 'image', 3);
   env.db.data.projects[ids.projectId].scheduleWriteMode = 'maintenance';
   await pageB.submit();
   await wait(80);
   env.db.data.projects[ids.projectId].scheduleWriteMode = 'ready';
-  const savedB = JSON.parse(env.drafts.get(DRAFT_KEY));
+  const savedB = draftMod.read(scopeB).record;
   assert.equal(savedB.state, 'failed', 'B 形成合法的失败草稿');
   assert.equal(savedB.publishSent, false);
   assert.equal(savedB.userId, secondUserId);
   assert.equal(pageB.data.canFinishDraft, true);
 
-  // 五、模块重建后 B 仍能确认结束：快照保留、槽清空、标记属于 B。
+  // 模块重建后 B 仍能确认结束；A 也可自己核对，两个标记互不覆盖。
   resetModules();
   pageB.onUnload();
   const rebuiltB = await openRecordPageAs(env, ids, 'openid-worker2');
@@ -10454,10 +11371,17 @@ test('R2-j 已确认的异作用域标记在清理前不放行新笔：清理失
   rebuiltB.finishFailedDraft();
   env.modals[env.modals.length - 1].success({ confirm: true });
   assert.equal(rebuiltB.data.draftFinished, true);
-  assert.equal(env.drafts.has(DRAFT_KEY), false);
-  assert.ok(archiveEntries(env)[pageB.requestId], 'B 的快照已保留');
-  assert.ok(archiveEntries(env)[savedA.requestId], 'A 的快照仍在');
-  assert.equal(runtimeOf(env).release.requestId, pageB.requestId, '标记属于 B 自己');
+  const rebuiltMod = require('../miniprogram/utils/site-record-draft');
+  assert.equal(rebuiltMod.read(scopeB).state, 'none');
+  assert.deepEqual(Array.from(env.drafts.values(), raw => JSON.parse(raw))
+    .find(value => value.entries?.[pageB.requestId]).entries[pageB.requestId].draft, savedB);
+  assert.equal(rebuiltMod.releaseMarker(scopeB).marker.requestId, pageB.requestId);
+  assert.equal(env.drafts.get(RUNTIME_KEY), runtimeDone);
+  assert.equal(env.drafts.get(ARCHIVE_KEY), archiveDone);
+  assert.equal(rebuiltMod.resolveReleased(scopeA).state, 'pending');
+  assert.equal(rebuiltMod.finishLocal(scopeA, savedA.requestId).ok, true);
+  assert.equal(rebuiltMod.resolveReleased(scopeA).cleaned, true);
+  assert.equal(rebuiltMod.resolveReleased(scopeB).cleaned, true);
   assert.equal(env.calls.length, finishCalls, '结束动作零云调用');
 });
 

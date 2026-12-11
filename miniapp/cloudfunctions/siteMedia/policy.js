@@ -4,7 +4,8 @@
 
 const APPID = 'wxfb4db1615ac15531';
 const ACTIONS = Object.freeze(['confirmSiteMediaUpload', 'getSiteMediaUploadResult']);
-const { validTrial, demolitionConfigValid, demolitionPlan, trialStage, ownerDecisionTrial } = require('./access');
+const { validTrial, demolitionConfigValid, demolitionPlan, trialStage, ownerDecisionTrial, pilotRecordWindow,
+  singleDemolitionDeclared, pilotStageWindow } = require('./access');
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' &&
@@ -53,6 +54,14 @@ function preflight({ config, event }) {
   }
   if (!isPlainObject(event) || !ACTIONS.includes(event.action)) {
     return fail('ACTION_NOT_ALLOWED', '动作不在 siteMedia 白名单内，已停止。');
+  }
+  if (singleDemolitionDeclared(config) && (!pilotStageWindow(config) || event.projectId !== config.pilotAdmission.projectId ||
+      event.mode !== 'stageAcceptance' || event.stage !== '拆改' || event.operation !== 'apply' || event.stageVersion !== 0)) {
+    return fail('ENTRY_DISABLED', '影像不属于本批首笔拆改申请。');
+  }
+  if (Object.hasOwn(config.pilotAdmission || {}, 'siteRecord') &&
+      (!pilotRecordWindow(config) || event.projectId !== config.pilotAdmission.projectId || event.mode !== undefined)) {
+    return fail('ENTRY_DISABLED', '本窗只开放指定试点的拆改开工影像。');
   }
   if (config.demolitionTrial != null) {
     if (config.demolitionTrial.firstPhotoObjectState === 'unknown') return fail('ENTRY_DISABLED', '首图对象尚未核实。');

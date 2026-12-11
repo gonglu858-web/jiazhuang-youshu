@@ -1,0 +1,54 @@
+<view class="page">
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <block wx:if="{{project}}">
+    <view class="title">{{project.name}}</view><view class="muted gap">{{inspectionMode ? '现场巡检' : '今日现场记录'}} · {{today}}</view>
+    <view wx:if="{{!draftLocked}}" class="card section">
+      <block wx:if="{{!inspectionMode}}">
+        <view class="label">施工安排 / 工种（自动带入）</view>
+        <picker wx:if="{{options.length > 1}}" range="{{options}}" range-key="label" value="{{optionIndex}}" disabled="{{saving || capturing || draftLocked}}" bindchange="changePlan"><view class="field">{{schedule.trade}} · {{schedule.stage}} ▾</view></picker>
+        <view wx:else class="readonly">{{schedule.trade}} · {{schedule.stage}}</view>
+        <view class="label">本次施工内容</view><view class="readonly prewrap">{{schedule.content}}</view>
+        <view class="label">预计完成日期</view><view class="readonly">{{schedule.expected}}</view><view class="small muted gap">施工内容和预计完成日期由管家填写。发布后，这条记录会保留当时的安排。</view>
+      </block>
+      <block wx:else>
+        <view class="label">关联施工阶段</view>
+        <picker range="{{inspectionStages}}" value="{{inspectionStageIndex}}" disabled="{{saving || capturing || draftLocked}}" bindchange="changeInspectionStage"><view class="field">{{inspectionStage || '请选择施工阶段'}} ▾</view></picker>
+        <view class="label">关联工种</view>
+        <picker range="{{inspectionTrades}}" value="{{inspectionTradeIndex}}" disabled="{{saving || capturing || draftLocked}}" bindchange="changeInspectionTrade"><view class="field">{{inspectionTrade || '请选择工种'}} ▾</view></picker>
+        <view class="small muted gap">管家巡检是补充记录，不替代对应工种师傅当天的施工记录，也不会把该工种标记为今日已更新。</view>
+      </block>
+      <view class="label">{{inspectionMode ? '巡检位置' : '施工位置'}}</view><view class="chips"><button wx:for="{{spaces}}" wx:key="name" class="chip {{item.selected ? 'selected' : ''}}" data-name="{{item.name}}" disabled="{{saving || draftLocked}}" bindtap="toggleSpace">{{item.name}}</button></view>
+      <input class="field gap" maxlength="120" value="{{location}}" disabled="{{saving || draftLocked}}" placeholder="快捷多选后，也可自由补充位置" bindinput="inputLocation" />
+      <view class="label">{{inspectionMode ? '巡检说明' : '现场施工说明'}}</view><textarea class="field" maxlength="1000" value="{{note}}" disabled="{{saving || draftLocked}}" placeholder="{{inspectionMode ? '填写本次巡检看到的现场情况' : '填写今天做了什么、现场进展如何'}}" bindinput="inputNote" />
+    </view>
+    <view wx:if="{{draftLocked}}" class="card section">
+      <view class="label">未决提交核对（原编号与原内容已锁定）</view>
+      <view class="readonly prewrap">提交编号：{{requestId}}</view>
+      <view class="label">{{inspectionMode ? '原巡检阶段与工种' : '原施工安排'}}</view>
+      <view class="readonly prewrap">{{inspectionMode ? (inspectionStage + ' · ' + inspectionTrade) : (schedule.label || schedule.id) + ' · 版本 ' + schedule.version}}</view>
+      <view class="label">原施工位置</view>
+      <view class="readonly prewrap">{{location || '（未填写）'}}</view>
+      <view class="label">原现场说明</view>
+      <view class="readonly prewrap">{{note || '（未填写）'}}</view>
+      <view class="small muted gap">{{reviewOnly ? '这里可以核对上次是否发布成功。结果确认前会保留原编号和影像。' : '即使今天没有安排或项目暂停提交，也可以按原编号查询。查询不会再次发送。'}}</view>
+    </view>
+    <view wx:if="{{canFinishDraft}}" class="card section">
+      <view class="label">未发布的草稿</view>
+      <view class="small muted">上次未发布。结束编辑后，手机会保留草稿副本。已上传的文件仍归原安排，不会删除。</view>
+      <view class="small muted gap">结束后请返回施工安排，选择当前任务并重新拍摄。手机上的临时文件可能已失效。</view>
+      <button class="secondary" disabled="{{saving || capturing || draftFinished}}" bindtap="finishFailedDraft">结束这次编辑</button>
+    </view>
+    <view wx:if="{{!reviewOnly}}" class="card">
+      <view class="subtitle">现场影像</view><view class="small muted gap">至少 3 张照片或 1 段视频；最多 9 张照片，每段视频不超过 60 秒。</view>
+      <view class="actions"><button class="secondary" data-type="image" disabled="{{saving || capturing || draftLocked || draftFinished || writableBlocked || images.length >= 9}}" bindtap="capture">拍摄照片</button><button class="secondary" data-type="video" disabled="{{saving || capturing || draftLocked || draftFinished || writableBlocked}}" bindtap="capture">录制视频</button></view>
+      <view class="gap">已选 {{images.length}} 张照片、{{videos.length}} 段视频</view><view class="small muted">{{mediaHint}}</view>
+      <view class="media-grid"><view wx:for="{{images}}" wx:key="id" class="media-item"><image class="media-image" src="{{item.path}}" mode="aspectFill" data-path="{{item.path}}" bindtap="previewImage" /><view class="media-time">{{item.watermarkText || item.capturedAt}}</view><button class="link" data-id="{{item.id}}" disabled="{{saving || capturing || draftLocked}}" bindtap="removeMedia">移除</button></view></view>
+      <view wx:for="{{videos}}" wx:key="id" class="gap"><video class="video" src="{{item.path}}" controls /><view class="media-time">{{item.watermarkText || item.capturedAt}} · {{item.durationSeconds || item.duration}} 秒</view><button class="link" data-id="{{item.id}}" disabled="{{saving || capturing || draftLocked}}" bindtap="removeMedia">移除视频</button></view>
+    </view>
+    <view wx:if="{{draftNotice}}" class="small muted gap">{{draftNotice}}</view>
+    <view wx:if="{{unknownResult}}" class="notice warning gap">发布结果未知：原提交编号与已确认影像已保留，请用原编号核对，不自动重发。</view>
+    <view wx:if="{{submitError}}" class="error">{{submitError}}</view><view wx:if="{{saving}}" class="small muted gap">{{saveProgress}}</view>
+    <button class="primary" loading="{{saving}}" disabled="{{saving || capturing || draftBlocked || draftFinished || writableBlocked}}" bindtap="submit">{{draftLocked ? '核对原编号回执' : (inspectionMode ? '发布巡检' : '发布施工记录')}}</button>
+    <view wx:if="{{!reviewOnly}}" class="small muted gap">发布后，项目成员可立即查看。已发布的记录和影像不能删除或覆盖。如需更正，请从原记录办理。</view>
+  </block>
+</view>

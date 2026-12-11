@@ -305,6 +305,7 @@ function installProof(ids, originalReportTrial = false, sameIssuePhotos = false,
 function setup(options = {}) {
   resetModules();
   const db = new MemoryDb();
+  if (options.release) db.command.set = sdkSetField;
   const calls = [];
   const ui = [];
   const navigations = [];
@@ -329,6 +330,7 @@ function setup(options = {}) {
   const captureQueue = [];
   const mediaConfig = media ? Object.freeze({
     enabled: true, envId: TARGET_ENV, bucket: storage.bucket,
+    ...(options.release ? { release: options.release } : {}),
     get rectificationProjectId() { return options.rectificationWindow?.(activeProjectId); },
     get rectificationTrial() { return options.rectificationTrial?.(); },
     get originalReportTrial() { return options.originalReportTrial?.(); },
@@ -349,7 +351,7 @@ function setup(options = {}) {
       '-protocol_whitelist', 'file', '-format_whitelist', 'image2',
       '-f', 'image2', '-pattern_type', 'none', '-i']),
     tempUrlMaxAgeSeconds: 600,
-    platform: Object.freeze({ rulesVerified: true, tempUrlHostVerified: true,
+    platform: Object.freeze({ rulesVerified: true, tempUrlHostVerified: true, forbidOverwriteVerified: !!options.release,
       imageParamsVerified: true, tempUrlHostAllowlist: Object.freeze(['synthetic-private.local']) }),
     syntheticSubstitute: true,
     note: '仅本地合成：不证明存储规则、首次上传归属、HTTPS 主机或图片参数已在平台验证。'
@@ -358,6 +360,7 @@ function setup(options = {}) {
   const warrantyTickets = new Map();
   const receiverClock = options.now || (() => NOW);
   const service = (options.createService || createService)(db, {
+    readArchiveMedia:options.readArchiveMedia, sendSubscription:options.sendSubscription,
     now: options.now || (() => NOW),
     id: prefix => `${prefix}_${++counter}${prefix === 'p' ? options.projectIdSuffix || '' : ''}`,
     bindingNumber: (() => { let n = 1000000000; return () => String(++n); })(),
@@ -385,7 +388,7 @@ function setup(options = {}) {
   };
   // 独立 siteMedia 窄函数：只替换 SDK/HTTPS/fs/进程/DB 边界，产品装配不变。
   const siteMediaHandler = media
-    ? require(options.siteMediaEntry || '../cloudfunctions/siteMedia/index.js').createMain(() => ({
+    ? (options.siteMediaModule || require(options.siteMediaEntry || '../cloudfunctions/siteMedia/index.js')).createMain(() => ({
       db, boundaries,
       getWXContext: () => ({ APPID, OPENID: openid, ENV: TARGET_ENV }),
       now: options.now || (() => NOW), nextId: prefix => `${prefix}_${++counter}`,
@@ -403,7 +406,7 @@ function setup(options = {}) {
     const action = args.data.action;
     let result;
     try {
-      if (media && args.name === 'siteMedia') {
+      if (media && ['siteMedia', 'releaseSiteMedia'].includes(args.name)) {
         const out = await siteMediaHandler(args.data);
         if (out && out.ok === false) {
           result = { __rejected: true, error: Object.assign(
@@ -667,6 +670,1384 @@ async function seed(env, workerTrade = '水电', primaryOpenid = 'openid-primary
 }
 
 function issuesRows(env) { return Object.values(env.db.data.issues || {}); }
+
+function releaseFixture(notifications) {
+  const projectId = 'p_' + '4'.repeat(32);
+  const userId = who => 'u_' + sha256(APPID + ':' + who).slice(0, 40);
+  const ownerUserId = userId('lead');
+  const entry = { id: projectId, ownerUserId, mode: 'active' };
+  const release = { enabled: true, region: 'ap-shanghai', projects: [entry] };
+  if (notifications?.archive) release.archive={enabled:true};
+  if (notifications) release.notifications = notifications.config;
+  let date = '2026-12-08';
+  const generated = {};
+  if (process.env.RELEASE_REVIEW_ROOT) {
+    const root = path.resolve(process.env.RELEASE_REVIEW_ROOT);
+    for (const [file, source] of Object.entries(require('../scripts/build-release.cjs').buildFunctions()))
+      assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), source, file);
+    generated.createService = require(path.join(root, 'releaseMemberAccess/service.js')).createService;
+    generated.siteMediaEntry = path.join(root, 'releaseSiteMedia/index.js');
+  }
+  if (!process.env.RELEASE_REVIEW_ROOT) {
+    // 用生成目录自己的相对依赖装入两份候选，不从开发目录补缺件。
+    const files = require('../scripts/build-release.cjs').buildFunctions();
+    const modules = new Map();
+    function fromBundle(file) {
+      if (modules.has(file)) return modules.get(file).exports;
+      assert.ok(files[file], file);
+      const module = { exports: {} };
+      modules.set(file, module);
+      const local = dep => dep.startsWith('./') ? fromBundle(path.posix.join(path.posix.dirname(file),
+        dep.endsWith('.js') ? dep : dep + '.js')) : require(dep);
+      vm.compileFunction(files[file], ['module','exports','require','__dirname','__filename'], { filename: file })(
+        module, module.exports, local, path.posix.dirname(file), file);
+      return module.exports;
+    }
+    generated.createService = fromBundle('releaseMemberAccess/service.js').createService;
+    generated.siteMediaModule = fromBundle('releaseSiteMedia/index.js');
+  }
+  const env = setup({ ...generated, media: true, release, disableWarrantyReceiver:true, distinctImageBytes: true, sendSubscription:notifications?.send, readArchiveMedia:notifications?.readMedia,
+    now: () => notifications?.clock || new Date(date + 'T02:00:00Z') });
+  const db = env.db.data;
+  const project = { _id: projectId, scope: 'production', name: '合成项目', ownerUserId, status: 'active', version: 1,
+    primaryOwnerUserId: null, scheduleEpoch: 1, scheduleSchemaVersion: require('../cloudfunctions/memberAccess/schedule-service').TASK_DIR_SCHEMA_VERSION,
+    scheduleWriteMode: 'ready', siteRecordWriteMode: 'ready', siteRecordSchemaVersion: 1, siteRecordEpoch: 1,
+    issueWriteMode: 'ready', issueSchemaVersion: 1, issueEpoch: 1, stageAcceptanceWriteMode: 'ready' };
+  Object.assign(db, { projects: { [projectId]: project }, project_members: {}, users: {}, invitations: {}, issues: {},
+    app_admins: { primary: { _id: 'primary', status: 'active', userId: ownerUserId } } });
+  const memberKey = who => 'm_' + sha256(projectId + ':' + userId(who)).slice(0, 40);
+  for (const [who, role] of [['lead', '负责人'], ['manager', '管家']]) {
+    const id = userId(who), key = memberKey(who);
+    db.users[id] = { _id: id, openid: who, status: 'active' };
+    db.project_members[key] = { _id: key, projectId, userId: id, roles: [role], status: 'active', version: 1,
+      trades: [], taskDirSchemaVersion: project.scheduleSchemaVersion, taskDirGeneration: 0 };
+  }
+  env.setProject(projectId);
+  const call = (who, action, data = {}) => env.call(who, 'release:' + action, { expectedActor: userId(who), ...data });
+  async function join(who, role) {
+    const { invitationCode, invitationId } = await call('manager', 'createInvitation', { role, trades: role === '师傅' ? ['拆改'] : [] });
+    await call(who, 'applyInvitation', { invitationCode });
+    assert.equal((await call(who, 'listMyProjects')).projects.length, 0);
+    const { bindingNumber } = await call(who, 'requestBindingNumber');
+    await call('manager', 'approveInvitation', { invitationId, applicantNumber: bindingNumber });
+    assert.deepEqual((await call(who, 'listMyProjects')).projects[0].roles, [role]);
+  }
+  async function photos(who, binding, stage, source = binding.requestId) {
+    const items = [];
+    for (let i = 0; i < 3; i++) {
+      const declared = { mediaType: 'image', source: 'camera', contentType: 'image/jpeg', capturedAt: date + ' 10:00:00',
+        bytes: 2048, durationSeconds: 0 };
+      const bytes = Buffer.alloc(declared.bytes, 0x41);
+      Buffer.from(sha256('synthetic-' + i), 'hex').copy(bytes);
+      const intent = await call(who, stage ? 'prepareDemolitionMedia' : 'prepareSiteMediaUpload',
+        { ...binding, clientKey: 'synthetic-' + i, declared, ...(!stage ? { contentDigest: sha256(bytes) } : {}) });
+      const { fileID } = await env.storage.upload({ cloudPath: intent.cloudPath, filePath: stage ? source + '-' + i : 'synthetic-' + i, openid: who, declared });
+      const data = { action: 'confirmSiteMediaUpload', projectId, requestId: binding.requestId,
+        uploadId: intent.uploadId, fileID, ...(stage ? { mode: 'stageAcceptance', stage: '拆改',
+          stageVersion: binding.expectedVersion, operation: binding.operation } : binding) };
+      const { result } = await wx.cloud.callFunction({ name: 'siteMedia', data });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      items.push({ uploadId: intent.uploadId, fileID, declared });
+    }
+    return items;
+  }
+  return { env, projectId, call, userId, memberKey, entry, release, join, photos, day: d => { date = d; } };
+}
+
+test('正式上线首批：准入、排工、两日报工、送审、回看及停写共用一套服务', async t => {
+  const { env, projectId, call, userId, entry, release, join, photos, day } = releaseFixture();
+  const state = () => env.db.data;
+  const snapshot = clone(state());
+  assert.equal((await call('guest', 'listMyProjects')).registered, false);
+  await assert.rejects(call('guest', 'applyInvitation', { invitationCode: 'A'.repeat(18) }), { code: 'CODE_INVALID' });
+  await assert.rejects(env.call('manager', 'identify'), { code: 'ENTRY_DISABLED' });
+  await assert.rejects(call('manager', 'setIssueWriteMode'), { code: 'ENTRY_DISABLED' });
+  await assert.rejects(call('manager', 'getMembers', { projectId: 'p_2' }), { code: 'NO_ACCESS' });
+  release.projects.push({ ...entry });
+  await assert.rejects(call('manager', 'listMyProjects'), { code: 'ENTRY_DISABLED' });
+  release.projects.pop();
+  assert.deepEqual(state(), snapshot);
+  await join('worker', '师傅');
+  const { scheduleId } = await call('manager', 'createSchedule', { requestId: 'schedule-a', form: {
+    workerUserId: userId('worker'), stage: '拆改', trade: '拆改', startDate: '2026-12-08', endDate: '2026-12-10',
+    expectedDate: '2026-12-10', restDays: [], content: '合成拆改' } });
+  const notes = [];
+  for (const date of ['2026-12-08', '2026-12-10']) {
+    day(date);
+    const binding = { requestId: 'day-' + date, scheduleId, scheduleVersion: 1, trade: '拆改' };
+    const media = await photos('worker', binding, false);
+    const payload = { ...binding, media, note: '合成进展', location: '厨房' };
+    const result = await call('worker', 'publishSiteRecord', payload);
+    notes.push({ date, payload, recordId: result.recordId });
+    assert.equal((await call('manager', 'getTodayTradeReport')).todayReport.doneCount, 1);
+  }
+  const apply = { requestId: 'stage-apply', expectedVersion: 0, operation: 'apply' };
+  const evidence = await photos('worker', apply, true);
+  await call('worker', 'saveDemolitionAcceptance', { ...apply, mediaIds: evidence.map(item => item.uploadId), note: '合成完工' });
+  // 在隔离副本上复原首个试点的停写状态，不通过生产接口修改项目归属。
+  const live = state();
+  const legacy = clone(live);
+  const old = legacy.projects[projectId];
+  Object.assign(old, { scope: 'pilot', pilotFirstScheduleId: scheduleId, scheduleWriteMode: 'maintenance',
+    siteRecordWriteMode: 'maintenance', issueWriteMode: 'maintenance', stageAcceptanceWriteMode: 'maintenance' });
+  delete old.completionMaterials;
+  env.db.data = legacy;
+  const baseline = clone(legacy);
+  entry.mode = 'pilotHistory';
+  const members = await call('manager', 'getMembers');
+  assert.equal(members.members.length, 3);
+  assert.equal(members.project.materialState, 'unavailable');
+  assert.equal(members.project.readOnly, true);
+  const schedule = (await call('worker', 'listSchedules')).schedules[0];
+  assert.deepEqual([schedule.id, schedule.version], [scheduleId, 1]);
+  const initial = await call('manager', 'getDemolitionAcceptance');
+  assert.equal(initial.version, 1);
+  const seen = new Set();
+  for (const item of initial.history[0].media) {
+    assert.ok((await call('manager', 'getDemolitionMedia', { historyVersion: 1, mediaId: item.id })).url);
+    seen.add(item.id);
+  }
+  assert.equal(seen.size, 3);
+  for (const row of notes) {
+    const record = (await call('worker', 'listSiteRecords', { date: row.date })).records[0];
+    assert.equal(record.id, row.recordId);
+    for (const item of record.media) {
+      assert.ok((await call('manager', 'getSiteRecordMediaAccess', { recordId: record.id, mediaId: item.id })).url);
+      seen.add(item.id);
+    }
+  }
+  assert.equal(seen.size, 9);
+  for (const action of ['getMaterialBatches','listIssues','getMasonryAcceptance','getWaterproofMedia'])
+    await assert.rejects(call('manager',action),{code:'ENTRY_DISABLED'});
+  await assert.rejects(call('manager', 'createSchedule'), { code: 'PROJECT_NOT_WRITABLE' });
+  entry.mode = 'active';
+  assert.deepEqual((await call('manager', 'listMyProjects')).projects, []);
+  assert.deepEqual(state(), baseline);
+  env.db.data = live;
+  const submit = { requestId: 'stage-submit', expectedVersion: 1, operation: 'submit' };
+  assert.match((await call('manager', 'getDemolitionAcceptance')).submitBlocked, /主业主/);
+  await assert.rejects(call('manager', 'prepareDemolitionMedia', submit), { code: 'STAGE_RECIPIENT_UNAVAILABLE' });
+  await join('primary', '主业主');
+  const stage = await call('manager', 'getDemolitionAcceptance');
+  assert.equal(stage.submitBlocked, '');
+  const copied = { ...submit, requestId:'copied-application' };
+  const repeats = await photos('manager', copied, true, apply.requestId);
+  await assert.rejects(call('manager','saveDemolitionAcceptance',{...copied, note:'复用申请照',
+    checked:stage.checks.map((_,i)=>String(i)),mediaIds:repeats.map(m=>m.uploadId)}),
+    err=>err.code==='BAD_INPUT' && err.message.includes('相同'));
+  const inspection = await photos('manager', submit, true);
+  const payload = { ...submit, mediaIds: inspection.map(item => item.uploadId), checked: stage.checks.map((_, i) => String(i)), note: '合成检查' };
+  const project = () => state().projects[projectId];
+  project().primaryOwnerUserId = userId('manager');
+  await assert.rejects(call('manager', 'saveDemolitionAcceptance', payload), { code: 'STAGE_RECIPIENT_UNAVAILABLE' });
+  project().primaryOwnerUserId = userId('primary');
+  env.armHook(data => { data.users[userId('primary')].status = 'disabled'; });
+  await assert.rejects(call('manager', 'saveDemolitionAcceptance', payload), { code: 'STAGE_RECIPIENT_UNAVAILABLE' });
+  state().users[userId('primary')].status = 'active';
+  assert.equal((await call('manager', 'saveDemolitionAcceptance', payload)).version, 2);
+  assert.equal((await call('primary', 'saveDemolitionAcceptance', { requestId: 'decide', expectedVersion: 2, operation: 'accept' })).version, 3);
+  entry.mode = 'readOnly';
+  const saved = clone(state());
+  await assert.rejects(call('manager', 'createInvitation', { role: '师傅' }), { code: 'PROJECT_NOT_WRITABLE' });
+  assert.equal((await call('manager', 'getDemolitionAcceptance')).writable, false);
+  for (const row of notes) {
+    const { records } = await call('manager', 'listSiteRecords', { date: row.date });
+    assert.equal(records.length, 1);
+    assert.equal(records[0].id, row.recordId);
+    assert.equal((await call('worker', 'getSiteRecordReceipt', row.payload)).recordId, row.recordId);
+    for (const photo of records[0].media) assert.ok((await call('manager', 'getSiteRecordMediaAccess',
+      { recordId: row.recordId, mediaId: photo.id })).url);
+  }
+  assert.deepEqual(state(), saved);
+  t.diagnostic('一套服务，2 天 6 张日报、师傅和管家另各 3 张，第 3 版通过，停写回看零新增。');
+});
+
+test('正式上线首批：生成入口只装入正式页面，首次加入、核准、换号及离页隔离', async () => {
+  const disabled = setup();
+  await assert.rejects(disabled.call('new-user', 'release:listMyProjects'), { code: 'ENTRY_DISABLED' });
+  assert.deepEqual(disabled.db.data, {});
+  const { checkWxml, checkWxss } = require('../scripts/check-pages.cjs');
+  assert.deepEqual(checkWxml(require.resolve('../release/home.wxml')), []);
+  assert.deepEqual(checkWxss(require.resolve('../release/home.wxss')), []);
+  const { env, projectId, memberKey, entry } = releaseFixture();
+  const { buildFiles, buildFunctions } = require('../scripts/build-release.cjs');
+  const files = buildFiles();
+  const functions = buildFunctions();
+  assert.equal(functions['releaseMemberAccess/media-config.js'], functions['releaseSiteMedia/config.js']);
+  assert.equal(functions['releaseMemberAccess/site-media-access.js'], functions['releaseSiteMedia/access.js']);
+  assert.match(functions['releaseMemberAccess/media-config.js'], /release: \{ enabled: false, projects: \[\] \}/);
+  const config = JSON.parse(files['project.config.json']);
+  const route = 'pages/home/home';
+  assert.equal(config.appid, APPID);
+  assert.deepEqual(JSON.parse(files['miniprogram/app.json']).pages, [route, 'pages/schedule/schedule', 'pages/record/record', 'pages/correction/correction',
+    'pages/issues/index','pages/issue-detail/index','pages/stage-acceptance/stage-acceptance','pages/materials/index','pages/extras/index','pages/design/index','pages/warranty/index']);
+  assert.ok(files['miniprogram/utils/issue-client.js']);
+  assert.doesNotMatch(Object.values(files).join('\n'), /identity-test|pilotAdmission|试用身份|权限检查|sandbox|synthetic-|connectionCheck/);
+  let app, page, envVersion = 'release';
+  const context = {
+    wx: { getAccountInfoSync: () => ({ miniProgram: { appId: APPID, envVersion } }),
+      cloud: { init: config => assert.ok(config.env), callFunction: args => {
+        assert.equal(args.name, 'releaseMemberAccess');
+        return wx.cloud.callFunction(args);
+      } } },
+    App: value => { app = value; }, getApp: () => app, Page: value => { page = value; }
+  };
+  context.require = dep => { assert.equal(dep, '../../utils/seed'); return require('../miniprogram/utils/seed'); };
+  vm.runInNewContext(files['miniprogram/app.js'], context);
+  app.onLaunch();
+  vm.runInNewContext(files['miniprogram/' + route + '.js'], context);
+  page.setData = (data, cb) => { Object.assign(page.data, data); cb?.(); };
+  for (const [, handler] of files['miniprogram/' + route + '.wxml'].matchAll(/bind\w+="(\w+)"/g))
+    assert.equal(typeof page[handler], 'function', handler);
+  page.onLoad();
+  const enter = async who => {
+    page.onHide();
+    env.setOpenid(who);
+    await page.onShow();
+    assert.equal(page.data.error, '');
+  };
+  const open = async () => {
+    await page.open({ currentTarget: { dataset: { id: projectId } } });
+    assert.equal(page.data.error, '');
+    assert.equal(page.data.project.id, projectId);
+  };
+  await enter('manager');
+  await open();
+  assert.equal(page.data.project.canInvite, true);
+  page.chooseRole({ detail: { value: page.data.roles.indexOf('师傅') } });
+  page.chooseTrade({ detail: { value: 0 } });
+  await page.invite();
+  const code = page.data.invite;
+  assert.equal(code.length, 18);
+  await enter('new-worker');
+  assert.equal(page.data.projects.length, 0);
+  assert.equal(page.data.canJoin, true);
+  assert.equal(page.data.invite, '');
+  await page.join({ detail: { value: { code } } });
+  await page.bindNumber();
+  const number = page.data.number;
+  assert.equal(number.length, 10);
+  await enter('manager');
+  await open();
+  const id = page.data.invitations[0].id;
+  await page.approve({ currentTarget: { dataset: { id } }, detail: { value: { number } } });
+  assert.equal(page.data.members.length, 3);
+  await enter('new-worker');
+  await open();
+  assert.equal(page.data.project.canInvite, false);
+  assert.equal(page.data.report, null);
+  env.holdOnce('release:listSiteRecords');
+  const pending = page.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  await enter('another');
+  env.releaseHeld();
+  await pending;
+  assert.equal(page.data.project, null);
+  assert.equal(page.data.members.length, 0);
+  env.db.data.project_members[memberKey('new-worker')].status = 'left';
+  await enter('new-worker');
+  assert.equal(page.data.projects.length, 0);
+  entry.mode = 'readOnly';
+  await enter('manager');
+  await open();
+  assert.equal(page.data.project.canInvite, false);
+  assert.equal(page.data.canJoin, false);
+  envVersion = 'unknown';
+  vm.runInNewContext(files['miniprogram/app.js'], { ...context });
+  app.onLaunch();
+  const before = env.calls.length;
+  await page.home();
+  assert.match(page.data.error, /环境/);
+  assert.equal(env.calls.length, before);
+});
+
+async function releaseGrant(f, by, who, role, trades = []) {
+  const { invitationCode, invitationId } = await f.call(by, 'createInvitation', { role, trades });
+  await f.call(who, 'applyInvitation', { invitationCode });
+  const { bindingNumber } = await f.call(who, 'requestBindingNumber');
+  const list = await f.call(by, 'listInvitations', { role });
+  assert.ok(list.invitations.some(row => row.id === invitationId));
+  await f.call(by, 'approveInvitation', { role, invitationId, applicantNumber: bindingNumber });
+}
+
+test('正式上线二批 08：负责人按号建档、指定管家、兼岗、本人接受更换，保留原审计', async () => {
+  const f = releaseFixture(), { env, projectId, call, memberKey, userId } = f;
+  env.db.data.projects = {};
+  env.db.data.project_members = {};
+  const name = '合成新项目';
+  await assert.rejects(call('manager', 'createReleaseProject', { name }), { code: 'NO_ACCESS' });
+  assert.deepEqual((await call('lead', 'listMyProjects')).slots, [projectId]);
+  await call('lead', 'createReleaseProject', { name });
+  assert.equal((await call('lead', 'createReleaseProject', { name })).recovered, true);
+  await assert.rejects(call('lead', 'createReleaseProject', { name: '异名' }), { code: 'PROJECT_EXISTS' });
+  assert.equal(Object.keys(env.db.data.audit_events).length, 1);
+  await releaseGrant(f, 'lead', 'manager', '管家');
+  await assert.rejects(call('manager', 'createInvitation', { role: '管家' }), { code: 'NO_ACCESS' });
+  await releaseGrant(f, 'manager', 'first', '主业主');
+  await releaseGrant(f, 'manager', 'first', '设计师');
+  await releaseGrant(f, 'manager', 'next', '家庭成员');
+  await releaseGrant(f, 'manager', 'next', '师傅', ['拆改','泥瓦']);
+  const before = clone(env.db.data.audit_events);
+  const transfer = { expectedVersion: env.db.data.projects[projectId].version, targetUserId: userId('next') };
+  await assert.rejects(call('manager', 'requestOwnerChange', transfer), { code: 'NO_ACCESS' });
+  await call('lead', 'requestOwnerChange', transfer);
+  const offerId = (await call('next', 'getMembers')).project.offerId;
+  assert.ok(offerId);
+  await assert.rejects(call('manager', 'acceptOwnerChange', { offerId }), { code: 'NO_ACCESS' });
+  assert.equal(env.db.data.projects[projectId].primaryOwnerUserId, userId('first'));
+  await call('next', 'acceptOwnerChange', { offerId });
+  await assert.rejects(call('next', 'acceptOwnerChange', { offerId }));
+  assert.deepEqual(env.db.data.project_members[memberKey('first')].roles, ['设计师','家庭成员']);
+  assert.deepEqual(env.db.data.project_members[memberKey('next')].roles, ['师傅','主业主']);
+  assert.deepEqual(env.db.data.project_members[memberKey('next')].trades, ['拆改','泥瓦']);
+  for (const [id,row] of Object.entries(before)) assert.deepEqual(env.db.data.audit_events[id], row);
+  assert.equal((await call('next','getMembers')).members.some(row => row.userId), false);
+  await call('lead', 'requestOwnerChange', { expectedVersion: env.db.data.projects[projectId].version,
+    targetUserId: userId('first') });
+  const second = (await call('first','getMembers')).project.offerId;
+  assert.ok(second && second !== offerId);
+  await call('first','acceptOwnerChange',{offerId:second});
+  assert.equal(env.db.data.projects[projectId].primaryOwnerUserId,userId('first'));
+});
+
+function releasePlan(f, worker = 'worker') {
+  return { stage: '拆改', trade: '拆改', workerUserId: f.userId(worker), startDate: '2026-12-08',
+    endDate: '2026-12-10', expectedDate: '2026-12-10', restDays: ['2026-12-09'], content: '合成拆改' };
+}
+
+test('正式上线二批 09：责任人同日多工种、休息日、同工种冲突、改派、未结保护和退册', async () => {
+  const f = releaseFixture(), { call, join, userId, day } = f;
+  await releaseGrant(f, 'manager','worker','师傅',['拆改','泥瓦']);
+  await join('other','师傅');
+  const form = releasePlan(f);
+  const original = { form, requestId: 'first' };
+  const { scheduleId } = await call('manager','createSchedule', original);
+  const second = await call('manager','createSchedule', { requestId: 'second', form: { ...form, stage: '砌墙', trade: '泥瓦' } });
+  assert.equal((await call('worker','getSiteRecordContext')).schedules.length, 2);
+  const receipt = { ...original, operation: 'createSchedule' };
+  assert.equal((await call('manager', 'getScheduleReceipt', receipt)).result.scheduleId, scheduleId);
+  await assert.rejects(call('worker', 'getScheduleReceipt', receipt));
+  await assert.rejects(call('manager', 'getScheduleReceipt', { ...receipt, form: { ...form, content: '异文' } }));
+  await assert.rejects(call('manager','createSchedule', { requestId: 'wrong', form }), { code: 'SCHEDULE_CONFLICT' });
+  day('2026-12-09');
+  assert.equal((await call('worker','getSiteRecordContext')).schedules.length, 0);
+  await assert.rejects(call('manager','removeMember', { userId: userId('worker') }), { code: 'WORKER_HAS_ACTIVE_SCHEDULES' });
+  const change = { scheduleId, requestId: 'transfer', workerUserId: userId('other'), expectedVersion: 1, reason: '改派' };
+  await call('manager','reassignSchedule', change);
+  await call('manager','cancelSchedule', { scheduleId: second.scheduleId, requestId: 'cancel', expectedVersion: 1, reason: '取消' });
+  day('2026-12-10');
+  assert.equal((await call('other','getSiteRecordContext')).schedules[0].version, 2);
+  await call('manager','removeMember',{ userId: userId('worker') });
+  await assert.rejects(call('worker','listSiteRecords'), { code: 'NO_ACCESS' });
+  assert.equal((await call('worker','listMyProjects')).projects.length, 0);
+});
+
+function releasePhone(f, who) {
+  const files = require('../scripts/build-release.cjs').buildFiles();
+  const cache = {};
+  f.env.setOpenid(who);
+  let app, page;
+  const api = { ...wx, requirePrivacyAuthorize:({success})=>success(), env: { USER_DATA_PATH: 'wxfile://synthetic' },
+    arrayBufferToBase64: data => Buffer.from(data).toString('base64'),
+    base64ToArrayBuffer: data => Uint8Array.from(Buffer.from(data,'base64')).buffer,
+    getAccountInfoSync: () => ({ miniProgram: { appId: APPID, envVersion: 'release' } }),
+    cloud: { ...wx.cloud, init() {} }, getFileSystemManager: () => ({
+      ...wx.getFileSystemManager(),
+      accessSync(file) { assert.ok(f.env.fileIndex.has(file)); },
+      readFileSync(file) {
+        const declared = f.env.fileIndex.get(file).declared;
+        const bytes = Buffer.alloc(declared.bytes, 0x41);
+        if (declared.mediaType === 'image') Buffer.from(sha256(file), 'hex').copy(bytes);
+        return bytes;
+      }
+    }) };
+  // 独立微信手机有各自的本机问题草稿，同人重进沿用原槽。
+  for (const key of ['getStorageSync','setStorageSync','removeStorageSync']) {
+    api[key] = (slot,...args) => wx[key](slot.startsWith('issue.pending.') ? who + ':' + slot : slot,...args);
+  }
+  function run(file) {
+    if (cache[file]) return cache[file];
+    assert.ok(files[file], file);
+    const module = { exports: {} };
+    vm.runInNewContext(files[file], { wx: api, getApp: () => app, App: a => { app = a; },
+      Page: p => { page = p; }, module, setTimeout, clearTimeout, console, Uint8Array, ArrayBuffer,
+      require: dep => run(path.posix.join(path.posix.dirname(file), dep + '.js')) }, { filename: file });
+    cache[file] = module.exports;
+    return module.exports;
+  }
+  run('miniprogram/app.js');
+  app.onLaunch();
+  app.session = { actor: f.userId(who), projectId: f.projectId };
+  return { api, app, async open(name, opts = {}, expectedError) {
+    const file = 'miniprogram/pages/' + name + '/' + (['issues','issue-detail','materials','extras','design','warranty'].includes(name) ? 'index' : name);
+    delete cache[file + '.js'];
+    run(file + '.js');
+    for (const [, handler] of files[file + '.wxml'].matchAll(/bind\w+="(\w+)"/g))
+      assert.equal(typeof page[handler], 'function', handler);
+    const current = page;
+    current.setData = (data, cb) => {
+      for (const [key, value] of Object.entries(data)) {
+        const parts = key.split('.');
+        const last = parts.pop();
+        parts.reduce((o, k) => o[k], current.data)[last] = value;
+      }
+      cb?.();
+    };
+    await current.onLoad({ projectId: f.projectId, ...opts });
+    await current.onShow?.();
+    if (['issues','issue-detail'].includes(name)) await new Promise(resolve => setImmediate(resolve));
+    if (expectedError) assert.match(current.data.error,expectedError);
+    else assert.equal(current.data.error || '', '', current.data.error);
+    return current;
+  } };
+}
+
+test('正式上线二批 09：生成排工页保存丢回执，账号隔离，原管家停写只读恢复', async () => {
+  const f = releaseFixture();
+  await f.join('worker','师傅');
+  const phone = releasePhone(f, 'manager');
+  const page = await phone.open('schedule');
+  page.update(releasePlan(f));
+  const request = phone.app.request.bind(phone.app);
+  phone.app.request = async (name, data) => {
+    const reply = await request(name, data);
+    if (name === 'createSchedule') throw Error('模拟回执丢失');
+    return reply;
+  };
+  await page.save({ currentTarget: { dataset: {} } });
+  assert.ok(page.data.pending);
+  const snapshot = clone(f.env.db.data);
+  page.onHide();
+  f.env.setOpenid('worker');
+  await page.onShow();
+  assert.equal(page.data.pending, null);
+  f.entry.mode = 'readOnly';
+  f.env.setOpenid('manager');
+  await page.onShow();
+  assert.equal(page.data.error, '');
+  assert.deepEqual(f.env.db.data, snapshot);
+  assert.equal(f.env.drafts.size, 0);
+});
+
+test('正式上线二批 09：正式首页隔日查阅，翻页中插入新笔，预览返回重定位，换账号清屏', async () => {
+  const f = releaseFixture();
+  await f.join('worker','师傅');
+  const { scheduleId } = await f.call('manager','createSchedule',{requestId:'schedule',form:releasePlan(f)});
+  const binding = { requestId:'history', scheduleId, scheduleVersion:1, trade:'拆改' };
+  const media = await f.photos('worker', binding, false);
+  const { recordId } = await f.call('worker','publishSiteRecord',
+    { ...binding, media, location:'厨房', note:'合成隔日回看' });
+  f.day('2026-12-10');
+  const records = f.env.db.data.site_records;
+  const insert = id => { records[id] = { ...clone(records[recordId]), _id:id,
+    date:'2026-12-10', publishedAt:'2026-12-10T01:00:00.000Z' }; };
+  for (let i=0;i<21;i++) insert('sr_page_' + i);
+  const phone = releasePhone(f,'manager');
+  const scroll = [], previews = [];
+  phone.api.pageScrollTo = opts => scroll.push(opts.selector);
+  phone.api.previewImage = opts => previews.push(opts.urls.length);
+  const home = await phone.open('home');
+  await home.open({currentTarget:{dataset:{id:f.projectId}}});
+  assert.equal(home.data.records.length,20,home.data.error);
+  assert.ok(home.data.schedules[0].workerLabel.endsWith(f.userId('worker').slice(-6)));
+  insert('sr_page_z');
+  const before = clone(f.env.db.data);
+  await home.more();
+  assert.equal(new Set(home.data.records.map(r => r.id)).size,22,home.data.error);
+  const last = home.data.records.at(-1);
+  assert.equal(last.id, recordId);
+  const photo = {currentTarget:{dataset:{record:recordId,media:last.media[0].id,type:'image'}}};
+  await home.preview(photo);
+  home.onHide();
+  await home.onShow();
+  assert.equal(home.data.records.length,23,home.data.error);
+  assert.deepEqual(scroll,['#report-22']);
+  await home.filter({detail:{value:'2026-12-08'}});
+  assert.equal(home.data.records.length,1);
+  assert.equal(home.data.records[0].id,recordId);
+  await home.preview(photo);
+  home.onHide();
+  f.env.setOpenid('guest');
+  await home.onShow();
+  assert.equal(home.data.records.length,0);
+  assert.equal(home.data.project,null);
+  assert.deepEqual(previews,[1,1]);
+  assert.deepEqual(scroll,['#report-22']);
+  assert.deepEqual(f.env.db.data,before);
+});
+
+test('正式上线二批 09/10：生成巡检、日报和更正页，逐张核对原图、回执和历史', async () => {
+  const f = releaseFixture();
+  await f.join('worker','师傅');
+  await f.call('manager','createSchedule',{requestId:'schedule',form:releasePlan(f)});
+  const manager = releasePhone(f,'manager');
+  const visit = await manager.open('record',{inspection:'1'});
+  visit.setData({ location: '厨房', note: '管家巡检' });
+  await visit.capture({ currentTarget: { dataset: { type: 'video' } } });
+  await visit.submit();
+  assert.equal(visit.data.submitError, '', visit.data.submitError);
+  assert.equal((await f.call('manager','getTodayTradeReport')).todayReport.doneCount, 0);
+  const worker = releasePhone(f,'worker');
+  const report = await worker.open('record');
+  assert.equal(report.data.schedule.content, '合成拆改');
+  report.setData({location:'厨房',note:'师傅报工'});
+  for (let i=0;i<3;i++) await report.capture({currentTarget:{dataset:{type:'image'}}});
+  assert.equal(report.data.images.length, 3, report.data.submitError);
+  const send = worker.api.cloud.callFunction;
+  worker.api.cloud.callFunction = async args => {
+    const response = await send(args);
+    if (args.data.action === 'release:publishSiteRecord' && response.result.ok) throw Error('合成超时');
+    return response;
+  };
+  await report.submit();
+  assert.ok(report.data.unknownResult, report.data.submitError);
+  const state = clone(f.env.db.data);
+  const uploads = f.env.storage.uploadCalls.length;
+  await report.submit();
+  assert.equal(report.data.unknownResult, false, report.data.submitError);
+  assert.equal(f.env.storage.uploadCalls.length, uploads);
+  assert.deepEqual(f.env.db.data, state);
+  assert.equal((await f.call('manager','getTodayTradeReport')).todayReport.doneCount, 1);
+  const list = (await f.call('worker','listSiteRecords')).records;
+  assert.equal(list.length, 2);
+  const record = list.find(row => row.kind === 'worker');
+  const recordId = record.id;
+  for (const m of record.media) assert.ok((await f.call('worker','getSiteRecordMediaAccess',{recordId,mediaId:m.id})).url);
+  const fix = await worker.open('correction',{recordId});
+  fix.chooseOriginal({currentTarget:{dataset:{id:record.media[0].id}}});
+  fix.editReason({detail:{value:'重拍模糊处'}});
+  await fix.captureReplacement();
+  assert.ok(fix.data.replacement, fix.data.error);
+  await fix.submit();
+  assert.equal(fix.data.error, '', fix.data.error);
+  const {page,phone}=await releaseHome(f,'manager');
+  const correction=page.data.tasks.find(t=>t.kind==='correction' && t.id===recordId);
+  assert.ok(correction);
+  let route;
+  phone.api.navigateTo=({url})=>{route=url;};
+  await page.openTask(completionTap({key:correction.key}));
+  const review=await phone.open('correction',Object.fromEntries(new URL(route,'https://synthetic.invalid').searchParams));
+  assert.ok(review.data.view.canConfirm);
+  await review.confirm();
+  assert.equal(review.data.error, '', review.data.error);
+  assert.equal((await releaseTasks(f,'manager')).some(t=>t.kind==='correction'),false);
+  const after = await f.call('worker','getSiteRecordCorrections',{recordId});
+  assert.equal(after.history[0].reason, '重拍模糊处');
+  assert.equal(after.history[0].previous.id, record.media[0].id);
+  assert.ok((await f.call('worker','getSiteRecordMediaAccess',{recordId,mediaVersion:0,mediaId:record.media[0].id})).url);
+  assert.equal(f.env.picks.every(row => row.source === 'camera'), true);
+  assert.ok(f.env.watermarkTexts.filter(text => text.includes('拍摄时间')).length >= 4);
+});
+
+test('正式上线二批 10：第二图已收丢响应，原件未知时不重传，重进沿原编号续交', async () => {
+  const f = releaseFixture();
+  await f.join('worker','师傅');
+  await f.call('manager','createSchedule',{requestId:'daily',form:releasePlan(f)});
+  const phone = releasePhone(f, 'worker');
+  const page = await phone.open('record');
+  page.setData({ location:'厨房', note:'保留原稿' });
+  for (let i=0;i<3;i++) await page.capture({currentTarget:{dataset:{type:'image'}}});
+  const upload = phone.api.cloud.uploadFile;
+  let count = 0;
+  phone.api.cloud.uploadFile = async input => {
+    const reply = await upload(input);
+    if (++count === 2) throw Error('合成丢回执');
+    return reply;
+  };
+  await page.submit();
+  const requestId = page.requestId;
+  assert.match(page.data.submitError, /未知/);
+  assert.ok(page.data.media.every(row => row.path.startsWith(phone.api.env.USER_DATA_PATH + '/daily-')));
+  assert.equal(count, 2);
+  const originalRead = f.env.boundaries.readTemp.bind(f.env.boundaries);
+  f.env.boundaries.readTemp = async () => ({ factsAvailable: false });
+  page.onUnload();
+  const restored = await phone.open('record');
+  assert.equal(restored.requestId, requestId);
+  assert.equal(restored.data.note,'保留原稿');
+  await restored.submit();
+  assert.equal(count, 2);
+  assert.equal(Object.keys(f.env.db.data.site_records || {}).length, 0);
+  f.env.boundaries.readTemp = originalRead;
+  await restored.submit();
+  assert.equal(restored.data.submitError, '', restored.data.submitError);
+  assert.equal(count, 3);
+  assert.equal(f.env.boundaries.writeFinalCalls.length, 3);
+  assert.equal(Object.keys(f.env.db.data.site_records).length, 1);
+  assert.equal(Object.values(f.env.db.data.site_record_receipts)[0].requestId, requestId);
+});
+
+test('正式上线二批 10：临时区候选、禁止覆盖、相册与超限拒绝、错号、错项目、过期及异文不固化', async () => {
+  const f = releaseFixture(), { call, projectId, env } = f;
+  await f.join('worker','师傅');
+  const { scheduleId } = await call('manager','createSchedule',{requestId:'schedule', form:releasePlan(f)});
+  const binding = { scheduleId, scheduleVersion:1, trade:'拆改',requestId:'media-scope' };
+  const declared = { mediaType:'image', source:'camera',contentType:'image/jpeg', capturedAt:'2026-12-08 10:00:00',
+    bytes:2048, durationSeconds:0 };
+  const prepare = extra => call('worker','prepareSiteMediaUpload',{...binding, contentDigest:'0'.repeat(64),
+    declared:{ ...declared,...extra }});
+  for (const extra of [{source:'album'},{source:'file'},{bytes:20971521},{contentType:'text/plain'},
+    {mediaType:'video', contentType:'video/mp4',durationSeconds:61}]) await assert.rejects(prepare(extra));
+  const { storageCandidate } = require('../scripts/build-release.cjs');
+  const rule = storageCandidate([projectId]);
+  assert.equal(rule.read,false);
+  assert.throws(() => storageCandidate(['.*']));
+  const { cloudPath, uploadId } = await prepare({});
+  assert.ok(rule.write.includes('resource.openid == auth.openid'));
+  const pattern = new RegExp(rule.write.split('(')[1].split('/.test')[0].slice(1));
+  assert.ok(pattern.test(cloudPath));
+  assert.ok(!pattern.test(cloudPath.replace('temp/', 'final/')));
+  assert.ok(!pattern.test(cloudPath.replace(projectId, 'p_' + '9'.repeat(32))));
+  const { signedForm } = require('../cloudfunctions/siteMedia/cos-photo-form');
+  const fields = signedForm('synthetic-1', 'final/example.mp4', Buffer.alloc(10), 1000, 61000,
+    {token:'synthetic',id:'synthetic',secret:'synthetic'}, 'video/mp4');
+  const policy = JSON.parse(Buffer.from(fields.policy,'base64').toString());
+  assert.ok(policy.conditions.some(row => row['x-cos-forbid-overwrite'] === 'true'));
+  assert.ok(policy.conditions.some(row => row['Content-Type'] === 'video/mp4'));
+  const { fileID } = await env.storage.upload({cloudPath, filePath:'altered',openid:'worker',declared});
+  const confirm = async (who, extra = {}) => {
+    env.setOpenid(who);
+    const { result } = await wx.cloud.callFunction({name:'releaseSiteMedia',
+      data:{action:'confirmSiteMediaUpload', ...binding, projectId, uploadId, fileID, ...extra}});
+    assert.equal(result.ok,false,JSON.stringify(result));
+  };
+  await confirm('manager');
+  await confirm('worker',{projectId:'p_'+'8'.repeat(32)});
+  await confirm('worker',{requestId:'changed'});
+  await confirm('worker');
+  f.day('2026-12-09');
+  await confirm('worker');
+  assert.equal(env.boundaries.writeFinalCalls.length,0);
+  assert.equal(Object.keys(env.db.data.site_records || {}).length,0);
+});
+
+async function releaseWorksite(notifications) {
+  const f = releaseFixture(notifications);
+  f.env.db.data.projects = {};
+  f.env.db.data.project_members = {};
+  await f.call('lead','createReleaseProject',{name:'合成全流程项目'});
+  await releaseGrant(f,'lead','manager','管家');
+  await f.join('owner','主业主');
+  await releaseGrant(f,'manager','worker','师傅',['拆改','泥瓦','水电','防水','木工','油漆','美缝','安装','保洁']);
+  return f;
+}
+async function releaseStageStep(f, who, stage, action, outcome) {
+  const page = await releasePhone(f,who).open('stage-acceptance',{stage});
+  const version = page.data.stage.version;
+  page.inputNote({detail:{value:'合成验收记录'}});
+  if (outcome) page.chooseOutcome({detail:{value:outcome}});
+  if (action === 'submit') completionCheckAll(page);
+  if (stage === '竣工验收与交付' && action === 'submit') await completionForm(page);
+  else if (action === 'apply' || action === 'waterNode' || action === 'submit' && stage !== '防水与闭水试验') {
+    for (let i=0;i<3;i++) await page.capture(completionTap({type:'image'}));
+    assert.equal(page.data.media.length,3,stage + ' ' + page.data.error);
+  }
+  await page.submit(completionTap({action}));
+  assert.equal(page.data.stage?.version,version+1,[stage,action,page.data.error,page.data.notice].join(' '));
+  page.onUnload();
+  return page.data.stage.history.at(-1);
+}
+async function releaseMaterial(f, who, operation, batchId) {
+  const page = await releasePhone(f,who).open('materials',{batchId});
+  await page.start(completionTap({operation}));
+  assert.equal(page.data.editing,operation,page.data.error);
+  if (operation === 'add') {
+    const form = {name:'合成地砖',brand:'合成品牌',spec:'600',quantity:'30',unit:'块',date:'2026-12-08',location:'厨房'};
+    for (const [key,value] of Object.entries(form)) page.input({...completionTap({key}),detail:{value}});
+  }
+  page.inputNote({detail:{value:'合成批次核对'}});
+  if (['add','resubmit','supplement'].includes(operation)) {
+    for (let i=0;i<3;i++) await page.capture(completionTap({type:'image'}));
+    assert.equal(page.data.media.length,3,page.data.error);
+    const count = f.env.storage.uploadCalls.length;
+    await page.save();
+    assert.match(page.data.error,/视频/);
+    assert.equal(f.env.storage.uploadCalls.length,count);
+    await page.capture(completionTap({type:'video'}));
+    assert.equal(page.data.media.length,4,page.data.error);
+  }
+  await page.save();
+  assert.equal(page.data.error,'',page.data.error);
+  assert.ok(page.data.batch);
+  const saved = page.data.batch;
+  page.onUnload();
+  return saved;
+}
+test('正式上线三批 13：逐批现场取证、异议重交、版本冲突与确认',async()=>{
+  const f = await releaseWorksite();
+  const first = await releaseMaterial(f,'manager','add');
+  assert.equal(first.status,'pending');
+  const issue = await releaseMaterial(f,'owner','report',first.id);
+  assert.equal(issue.status,'issue');
+  const revised = await releaseMaterial(f,'manager','resubmit',first.id);
+  assert.equal(revised.status,'pending');
+  assert.equal(new Set([...first.media,...revised.media].map(m=>m.id)).size,8);
+  await assert.rejects(f.call('owner','saveMaterialBatch',{batchId:first.id,expectedVersion:1,
+    requestId:'old',operation:'confirm'}),{code:'MATERIAL_CONFIRM_VERSION_CONFLICT'});
+  const done = await releaseMaterial(f,'owner','confirm',first.id);
+  assert.equal(done.version,4);
+  assert.equal(done.status,'confirmed');
+  for (const batch of [first,revised]) for (const item of batch.media)
+    assert.ok((await f.call('owner','getMaterialMedia',{batchId:first.id,historyVersion:batch.version,mediaId:item.id})).url);
+});
+test('正式上线三批 12：同一项目走完十一阶段，防水重计、第四节点复用、送审后新增批次拦截交付',async t=>{
+  const f = await releaseWorksite({archive:true,readMedia:async({fileID})=>
+    f.env.storage.objects.get(fileID.replace(/^cloud:\/\/[^/]+\//,''))?.finalBytes});
+  const phone = releasePhone(f,'manager');
+  const home = await phone.open('home');
+  await home.open(completionTap({id:f.projectId}));
+  const urls = [];
+  phone.api.navigateTo = args=>urls.push(args.url);
+  for (const page of ['issues','materials']) home.workflow(completionTap({page}));
+  for (const stage of home.data.stageNames) home.workflow(completionTap({page:'stage-acceptance',stage}));
+  assert.equal(new Set(urls).size,13);
+  const water = '防水与闭水试验', completion = '竣工验收与交付';
+  for (const stage of home.data.stageNames) {
+    const step = (who,op,outcome)=>releaseStageStep(f,who,stage,op,outcome);
+    if (stage !== completion) await step('worker','apply');
+    let fourth;
+    if (stage === water) {
+      const node = outcome => step('manager','waterNode',outcome);
+      await node();
+      await node('failed');
+      f.day('2026-12-09');
+      const refill = await node();
+      f.day('2026-12-11');
+      await assert.rejects(f.call('manager','saveWaterproofAcceptance',{operation:'waterNode',nodeIndex:1,
+        outcome:'passed',requestId:'early',expectedVersion:refill.version,note:'合成提前',mediaIds:[]}),
+        err=>err.code==='BAD_INPUT' && err.message.includes('72'));
+      f.day('2026-12-12');
+      const pass = await node('passed');
+      assert.equal(pass.occurredMs-refill.occurredMs,72*3600000);
+      await node();
+      fourth = await node();
+    }
+    const submission = await step('manager','submit');
+    if (fourth) assert.deepEqual(submission.media,fourth.media);
+    if (stage === completion) {
+      const batch = await releaseMaterial(f,'manager','add');
+      await assert.rejects(f.call('owner','saveCompletionAcceptance',{operation:'accept',requestId:'early-final',
+        expectedVersion:submission.version,note:'合成'}),{code:'COMPLETION_MATERIALS_OPEN'});
+      assert.equal(f.env.db.data.projects[f.projectId].status,'active');
+      await releaseMaterial(f,'owner','confirm',batch.id);
+    }
+    await step('owner','accept');
+  }
+  assert.equal(f.env.db.data.projects[f.projectId].status,'completed');
+  const rows = Object.values(f.env.db.data.stage_acceptance_history);
+  assert.equal(rows.filter(r=>r.operation==='accept').length,11);
+  assert.equal(rows.at(-2).handover.date,completionFields.date);
+  const archived = await releasePhone(f,'manager').open('home');
+  await archived.open(completionTap({id:f.projectId}));
+  assert.equal(archived.data.project?.readOnly,true,archived.data.error);
+  const delivery = await f.call('owner','getCompletionAcceptance');
+  assert.equal(delivery.writable,false);
+  assert.equal(delivery.history[0].handover.date,completionFields.date);
+  assert.ok((await f.call('owner','getCompletionMedia',{historyVersion:1,mediaId:delivery.history[0].media[0].id})).url);
+  assert.equal((await f.call('owner','getMaterialBatches')).batches[0].status,'confirmed');
+  await assert.rejects(f.call('manager','saveMaterialBatch',{}),{code:'PROJECT_NOT_WRITABLE'});
+  const before=clone(f.env.db.data.projects[f.projectId]);
+  assert.equal(before.scheduleWriteMode,'maintenance');
+  const repair=await releasePhone(f,'owner').open('warranty');
+  warrantyForm(repair,'合成竣工后报修');await repair.save();
+  assert.ok(repair.data.warranty?.id,repair.data.error);
+  assert.deepEqual(f.env.db.data.projects[f.projectId],before);
+  const archive=await f.call('lead','exportProjectArchive');
+  const saved=f.env.db.data.project_archive_exports[archive.archiveId];
+  assert.ok(saved.fileCount>=Object.keys(f.env.db.data.media_assets).length);
+  const {collections,backup,restore}=require('../local/release-recovery.cjs');
+  const db=Object.fromEntries(collections.map(k=>[k,Object.values(f.env.db.data[k]||{})]));
+  const checkpoint='2026-12-12T03:00:00Z', source='synthetic-full',key=require('node:crypto').randomBytes(32);
+  const store=new Map(),copy=new Map();
+  const {id}=await backup({snapshot:{source,checkpoint,db},key,
+    readObject:fileID=>f.env.storage.objects.get(fileID.replace(/^cloud:\/\/[^/]+\//,''))?.finalBytes,
+    writeExclusive:(k,v)=>{assert.ok(!store.has(k));store.set(k,v);}});
+  const result=await restore({id,source,key,read:k=>store.get(k),incidentAt:checkpoint,now:()=>Date.parse(checkpoint)+5000,
+    target:{name:'synthetic-restore',isolated:true,empty:()=>!copy.size,putObject:(k,v)=>copy.set(k,Buffer.from(v)),
+      readObject:k=>copy.get(k),putCollection:(k,v)=>copy.set(k,v),readCollection:k=>copy.get(k)}});
+  assert.equal(result.objects,db.media_assets.length);
+  assert.equal(copy.get('stage_acceptance_history').length,38);
+  assert.equal(copy.get('warranty_records').length,1);
+  t.diagnostic('完工档案影像条目 '+saved.fileCount+'，隔离内存回读 '+result.objects+' 件');
+  t.diagnostic('同一项目阶段历史 '+rows.length+'，影像台账 '+Object.keys(f.env.db.data.media_assets).length);
+});
+
+test('正式上线三批 11：业主登记、管家派工、师傅整改、业主退回再验，未结束不能通过阶段', async () => {
+  const f = await releaseWorksite();
+  const list = await releasePhone(f,'owner').open('issues');
+  for (const [k,v] of Object.entries({stage:'拆改',title:'墙面遗留',location:'厨房',description:'合成待处理'})) list.editForm(k,v);
+  await list.chooseReportPhotoFromAlbum();
+  await list.submit();
+  const issue = () => Object.values(f.env.db.data.issues)[0];
+  assert.ok(issue(),[list.data.error,list.data.submitError,list.data.draftNotice].join(' '));
+  const issueId = issue()._id;
+  list.onUnload();
+  const detail = who => releasePhone(f,who).open('issue-detail',{issueId});
+  const review = await detail('manager');
+  assert.equal(review.data.issue.originalMedia.length,1);
+  review.setReviewOutcome(completionTap({value:'need_fix'}));
+  review.inputReviewNote({detail:{value:'现场复查'}});
+  review.inputReviewBasis({detail:{value:'现场照片'}});
+  await review.submitReview();
+  assert.equal(issue().version,2,review.data.submitError);
+  review.startNew();
+  review.onUnload();
+  await releaseStageStep(f,'worker','拆改','apply');
+  await releaseStageStep(f,'manager','拆改','submit');
+  for (const round of [1,2]) {
+    const manager = await detail('manager');
+    assert.equal(manager.data.workers.length,1,manager.data.workerError);
+    manager.pickWorker({detail:{value:0}});
+    manager.inputAssignRequirements({detail:{value:'整改墙面'}});
+    manager.pickAssignDue({detail:{value:'2026-12-12'}});
+    await manager.submitAssign();
+    assert.equal(issue().currentRound,round,manager.data.submitError);
+    manager.startNew();
+    manager.onUnload();
+    const page = await releasePhone(f,'worker').open('issue-detail',{issueId});
+    page.inputRectNote({detail:{value:'已按要求整改'}});
+    await page.chooseRectPhoto();
+    await page.submitRect();
+    assert.equal(issue().status,'awaiting_owner',[page.data.error,page.data.rectError,page.data.submitError].join(' '));
+    page.onUnload();
+    await assert.rejects(f.call('owner','saveDemolitionAcceptance',{operation:'accept',requestId:'pending-'+round,
+      expectedVersion:2,note:'合成'}),{code:'STAGE_ISSUES_OPEN'});
+    const owner = await detail('owner');
+    const photo = owner.data.decideRect.media[0];
+    await owner.openRectMedia(completionTap({id:photo.id}));
+    assert.equal(f.env.storage.tempCalls.at(-1).fileID,f.env.db.data.media_assets[photo.id].finalFileID);
+    owner.setDecideDecision(completionTap({value:round===1?'reject':'accept'}));
+    if (round===1) owner.inputDecideReason({detail:{value:'仍有遗漏'}});
+    await owner.submitDecide();
+    assert.equal(issue().status,round===1?'rectifying':'closed',owner.data.submitError);
+    owner.startNew();
+    owner.onUnload();
+  }
+  assert.equal(issue().status,'closed');
+  assert.equal(issue().currentRound,2);
+  const rounds = Object.values(f.env.db.data.issue_rectifications);
+  assert.deepEqual(rounds.map(r=>r.status),['returned','accepted']);
+  assert.equal(new Set(rounds.map(r=>r.submission.media[0].id)).size,2);
+  for (const row of rounds) {
+    assert.equal(row.submission.submittedByUserId,f.userId('worker'));
+    assert.equal(row.decision.decidedByUserId,f.userId('owner'));
+  }
+  await releaseStageStep(f,'owner','拆改','accept');
+});
+
+test('正式上线三批 11：未认可说明和问题查询失败均阻断验收，认可后才可通过',async()=>{
+  const f = await releaseWorksite();
+  await releaseStageStep(f,'worker','拆改','apply');
+  await releaseStageStep(f,'manager','拆改','submit');
+  await f.call('owner','reportIssue',{requestId:'new',title:'合成说明',location:'厨房',description:'需要核实',stage:'拆改'});
+  const issueId = Object.keys(f.env.db.data.issues)[0];
+  await f.call('manager','reviewIssue',{issueId,requestId:'explain',expectedVersion:1,outcome:'no_fix',note:'已核实',basis:'现场核对'});
+  const decide = () => f.call('owner','saveDemolitionAcceptance',{operation:'accept',requestId:'hold',expectedVersion:2,note:'已核对'});
+  await assert.rejects(decide(),{code:'STAGE_ISSUES_OPEN'});
+  await f.call('owner','confirmIssueExplanation',{issueId,requestId:'confirm',expectedVersion:2,decision:'accept'});
+  const db = f.env.db, collection = db.collection;
+  let attempts = 0;
+  db.collection = function(name) {
+    if (name === 'issues') { attempts++; throw Error('合成读取失败'); }
+    return collection.call(this,name);
+  };
+  try { await assert.rejects(decide()); } finally { db.collection = collection; }
+  assert.ok(attempts);
+  assert.equal(Object.keys(db.data.stage_acceptance_history).length,2);
+  await releaseStageStep(f,'owner','拆改','accept');
+});
+
+test('正式上线三批 13：旧批缺证先补拍，主业主单独确认，停写只读保留历史',async()=>{
+  const f = await releaseWorksite();
+  const {id} = await releaseMaterial(f,'manager','add');
+  const old = f.env.db.data.material_batches[id];
+  old.media = [];
+  const read = () => f.call('owner','getMaterialBatches',{batchId:id});
+  const confirm = who => f.call(who,'saveMaterialBatch',{operation:'confirm',batchId:id,expectedVersion:1,requestId:'no-photo',note:'合成确认'});
+  assert.equal((await read()).batch.status,'needsEvidence');
+  await assert.rejects(confirm('owner'),{code:'MATERIAL_STATE_CONFLICT'});
+  await assert.rejects(confirm('worker'),{code:'NO_ACCESS'});
+  const updated = await releaseMaterial(f,'manager','supplement',id);
+  assert.equal(updated.status,'pending');
+  assert.equal(updated.media.length,4);
+  await releaseMaterial(f,'owner','confirm',id);
+  f.entry.mode = 'readOnly';
+  const snapshot = JSON.stringify(f.env.db.data);
+  const saved = await read();
+  assert.equal(saved.batch.history.length,3);
+  assert.equal(saved.batch.status,'confirmed');
+  assert.equal(saved.canAdd,false);
+  assert.equal((await f.call('manager','getIssueContext')).writable.allowed,false);
+  for (const action of ['saveMaterialBatch','reportIssue','saveWaterproofAcceptance','prepareIssueMediaUpload'])
+    await assert.rejects(f.call('manager',action),{code:'PROJECT_NOT_WRITABLE'});
+  assert.equal(JSON.stringify(f.env.db.data),snapshot);
+});
+
+test('正式上线三批 12：管家退回、主业主退回、管家安排返工后重新申请，历史按原版可查',async()=>{
+  const f = await releaseWorksite();
+  for (const [who,op] of [['worker','apply'],['manager','sendBack'],['worker','apply'],['manager','submit'],
+    ['owner','reject'],['manager','arrange'],['worker','apply'],['manager','submit'],['owner','accept']])
+    await releaseStageStep(f,who,'拆改',op);
+  const {history,status} = await f.call('owner','getDemolitionAcceptance');
+  assert.equal(status,'passed');
+  assert.equal(history.length,9);
+  assert.deepEqual(history.map(h=>h.action),['apply','sendBack','apply','submit','reject','arrange','apply','submit','accept']);
+  const ids = new Set();
+  for (const row of history) for (const image of row.media) {
+    ids.add(image.id);
+    assert.ok((await f.call('manager','getDemolitionMedia',{historyVersion:row.version,mediaId:image.id})).url);
+  }
+  assert.equal(ids.size,15);
+});
+
+const releaseTasks = async (f,who) => (await f.call(who,'listReleaseTasks')).tasks;
+async function releaseHome(f,who) {
+  const phone=releasePhone(f,who), page=await phone.open('home');
+  await page.open(completionTap({id:f.projectId}));
+  assert.ok(page.data.project,page.data.error);
+  assert.ok(!page.data.taskError,page.data.taskError);
+  return {phone,page};
+}
+test('正式上线四批 14：费用分权与撤权、改价重签、派工隔离、双拍与验收',async()=>{
+  const f=await releaseWorksite();
+  await releaseGrant(f,'manager','designer','设计师');
+  await releaseGrant(f,'manager','family','家庭成员');
+  await releaseGrant(f,'manager','other','师傅',['水电']);
+  const open=(who,id)=>releasePhone(f,who).open('extras',{id,work:who==='worker'?'1':'0'});
+  const add=await open('manager');
+  extraStart(add,'add'); fillExtra(add); await extraPhotos(add,1); await add.save();
+  assert.equal(add.data.error,'');
+  const id=add.data.extra.id;
+  assert.equal(add.data.extra.proposal.price.total,20000);
+  for(const [by,who,role] of [['owner','family','家庭成员'],['lead','designer','设计师']]){
+    for(const allowed of [false,true]){
+      const view=await f.call(who,'getExtraWork',{extraId:id});
+      assert.equal(!!view.extra.proposal.price,allowed);
+      if(!allowed) assert.doesNotMatch(JSON.stringify(view),/(?:^|[^a-zA-Z0-9])20000(?![a-zA-Z0-9])|合成增加原因|"price"/);
+      if(allowed) break;
+      const grant=await open(by,id);
+      await grant.setGrant(completionTap({id:f.userId(who),role}));
+      assert.equal(grant.data.error,'');
+    }
+    await (await open(by,id)).setGrant(completionTap({id:f.userId(who),role}));
+    assert.equal((await f.call(who,'getExtraWork',{extraId:id})).extra.proposal.price,undefined);
+  }
+  for(const revised of [false,true]){
+    if(revised){
+      const page=await open('manager',id);
+      extraStart(page,'revise');fillExtra(page,{...extraForm,material:'88.35',delayDays:'2'});
+      extraNote(page,'材料变更');await extraPhotos(page,1);await page.save();
+      assert.equal(page.data.error,'');
+      assert.equal(page.data.extra.proposal.price.total,21000);
+    }
+    assert.equal((await releaseTasks(f,'worker')).filter(t=>t.kind==='extra').length,0);
+    assert.ok((await releaseTasks(f,'owner')).some(t=>t.id===id));
+    await extraDecision(await open('owner',id),'approve');
+    await extraAssign(await open('manager',id),f.userId('worker'),'2026-12-08');
+  }
+  const {page,phone}=await releaseHome(f,'worker');
+  const job=page.data.tasks.find(t=>t.id===id);
+  assert.ok(job?.workerOnly);
+  let route;
+  phone.api.navigateTo=({url})=>{route=url;};
+  await page.openTask(completionTap({key:job.key}));
+  assert.match(route,/extras\/index.*work=1/);
+  assert.equal((await f.call('other','getExtraSchedule')).tasks.length,0);
+  assert.doesNotMatch(JSON.stringify(await f.call('worker','getExtraSchedule')),/price|(?:^|[^a-zA-Z0-9])(?:21000|20000)(?![a-zA-Z0-9])|合成增加原因/);
+  for(const [who,op] of [['worker','apply'],['manager','submit']]){
+    const step=await open(who,id);
+    extraStart(step,op);extraNote(step,'已完成现场核对');await extraPhotos(step);await step.save();
+    assert.equal(step.data.error,'');
+  }
+  const owner=await open('owner',id); await extraDecision(owner,'accept');
+  assert.equal(owner.data.extra.status,'completed');
+  assert.equal((await releaseTasks(f,'owner')).some(t=>t.id===id),false);
+});
+
+test('正式上线四批 15：设计师与负责人版本、施工图单双格式、封面与全景链接',async()=>{
+  const f=await releaseWorksite();
+  await releaseGrant(f,'manager','designer','设计师');
+  async function open(who,id){
+    const phone=releasePhone(f,who), files=designFiles(phone.api);
+    const page=await phone.open('design',{id});
+    assert.equal(page.data.error,'');
+    return {page,files};
+  }
+  const pdf=syntheticPdf('第一版'),cad=syntheticCad('第二版');
+  let id;
+  for(const [i,formats] of [['pdf'],['dwg'],['pdf','dwg']].entries()){
+    const {page,files}=await open(i===1?'lead':'designer',id);
+    editDesign(page,'drawing','合成图纸');
+    for(const format of formats) await files.choose(page,'图纸.'+format,format==='pdf'?pdf:cad);
+    const saved=await saveDesignPage(page);id=saved.id;assert.equal(saved.version,i+1);
+  }
+  const viewer=await open('worker',id);
+  assert.equal(viewer.page.data.canManage,false);
+  for(const [version,format] of [[1,'pdf'],[2,'dwg'],[3,'pdf'],[3,'dwg']])
+    await viewDesignFile(viewer.page,viewer.files,version,'图纸.'+format,format,format==='pdf'?pdf:cad);
+  const artist=await open('designer');
+  editDesign(artist.page,'render','客厅效果图');
+  const image=syntheticJpg('客厅');
+  await artist.files.choose(artist.page,'客厅.jpg',image);
+  const render=await saveDesignPage(artist.page);
+  const owner=await open('owner',render.id);
+  await viewDesignFile(owner.page,owner.files,1,'客厅.jpg','image',image);
+  const cover=syntheticJpg('封面'), link='https://panorama.invalid/room';
+  const {page,files}=await open('lead');
+  editDesign(page,'panorama','全景',link);
+  await files.choose(page,'封面.jpg',cover);
+  const pano=await saveDesignPage(page);
+  const manager=await open('manager',pano.id);
+  assert.equal(manager.page.data.canManage,false);
+  await viewDesignFile(manager.page,manager.files,1,'封面.jpg','image',cover);
+  manager.page.showPanorama();manager.page.copyPanorama();
+  assert.deepEqual(manager.files.pasted,[link]);
+});
+
+function reminderFixture(){
+  const sent=[];
+  const config={enabled:true,state:'trial',templates:Object.fromEntries(
+    ['invite','daily','rectification','stage','material'].map(k=>[k,{id:'synthetic-'+k,field:'thing1'}]))};
+  let seq=0;
+  const grant=(f,who,kind)=>f.call(who,'setReleaseSubscription',{kind,templateId:'synthetic-'+kind,
+    accepted:true,requestId:'synthetic-opt-'+(++seq)});
+  const options={config,clock:new Date('2026-12-08T08:59:00Z'),send:async payload=>{sent.push(payload);if(options.fail) throw Error("发送结果未知");return {errCode:0};}};
+  return {sent,options,grant};
+}
+test('正式上线四批 16：拒绝订阅仍可按排工办理，17 点提醒去重、休息日停发、过期待办失效',async()=>{
+  const {options,sent,grant}=reminderFixture();
+  const f=await releaseWorksite(options);
+  const {scheduleId}=await f.call('manager','createSchedule',{requestId:'first',form:releasePlan(f)});
+  await f.call('manager','createSchedule',{requestId:'second',form:{...releasePlan(f),trade:'泥瓦',stage:'砌墙'}});
+  const {phone,page}=await releaseHome(f,'worker');
+  let route,choice='reject';
+  phone.api.navigateTo=({url})=>{route=url;};
+  phone.api.requestSubscribeMessage=({tmplIds,success})=>success({[tmplIds[0]]:choice});
+  const tap=completionTap({kind:'daily'});
+  await page.subscribe(tap);
+  assert.match(page.data.reminderNotice,/未订阅/);
+  const tasks=page.data.tasks.filter(t=>t.kind==='daily');
+  assert.equal(tasks.length,2);
+  const task=tasks.find(t=>t.id!==scheduleId);
+  await page.openTask(completionTap({key:task.key}));
+  const opts=Object.fromEntries(new URL(route,'https://synthetic.invalid').searchParams);
+  const record=await phone.open('record',opts);
+  assert.equal(record.data.schedule?.id,task.id,record.data.error);
+  const tick=()=>f.env.service.runReminders();
+  choice='accept';await page.subscribe(tap);
+  assert.match(page.data.reminderNotice,/已登记/);
+  await tick();assert.equal(sent.length,0);
+  options.clock=new Date('2026-12-08T09:00:00Z');await tick();await tick();
+  assert.equal(sent.length,1);assert.equal(sent[0].touser,'worker');
+  assert.match(sent[0].page,/pages\/home\/home.*task=/);
+  await grant(f,'worker','daily');await tick();await tick();assert.equal(sent.length,2);
+  assert.equal(new Set(sent.map(row=>row.page)).size,2);
+  await grant(f,'worker','daily');await tick();assert.equal(sent.length,2);
+  options.clock=new Date('2026-12-09T09:00:00Z');await tick();assert.equal(sent.length,2);
+  route=null;await page.openTask(completionTap({key:task.key}));assert.equal(route,null);
+  assert.match(page.data.taskError,/已变化/);
+  assert.ok(!(await phone.open('record',opts,/休息|安排/)).data.schedule);
+  await assert.rejects(f.call('worker','runReminders'));
+});
+test('正式上线四批 16：核准邀请、整改派工即时提醒，北京时间截止前一天及当天 8 点各一次',async()=>{
+  const {options,sent,grant}=reminderFixture();
+  const f=await releaseWorksite(options);
+  await grant(f,'manager','invite');
+  await releaseGrant(f,'manager','family','家庭成员');
+  assert.deepEqual(sent.map(p=>p.touser),['manager']);
+  assert.equal((await releaseTasks(f,'manager')).some(t=>t.kind==='invite'),false);
+  const {issueId}=await f.call('owner','reportIssue',{requestId:'new',title:'合成说明',location:'厨房',description:'需要核实',stage:'拆改'});
+  assert.ok((await releaseTasks(f,'manager')).some(t=>t.id===issueId));
+  await f.call('manager','reviewIssue',REVIEW('check',issueId,1,'need_fix'));
+  await grant(f,'worker','rectification');
+  await f.call('manager','assignRectification',ASSIGN('dispatch',issueId,2,f.userId('worker'),'2026-12-10'));
+  assert.ok((await releaseTasks(f,'worker')).some(t=>t.kind==='rectification' && t.id===issueId));
+  assert.deepEqual(sent.map(p=>p.touser),['manager','worker']);
+  for(const [i,date] of ['2026-12-09','2026-12-10'].entries()){
+    const start=Date.parse(date+'T00:00:00Z');
+    await grant(f,'worker','rectification');
+    options.clock=new Date(start-1000);await f.env.service.runReminders();assert.equal(sent.length,2+i);
+    options.clock=new Date(start);await f.env.service.runReminders();assert.equal(sent.length,3+i);
+    await grant(f,'worker','rectification');await f.env.service.runReminders();assert.equal(sent.length,3+i);
+  }
+  assert.equal((await releaseTasks(f,'family')).length,0);
+});
+test('正式上线四批 16：现任主业主的阶段与材料待办、消息失败不回滚、只读与失权保护',async()=>{
+  const {options,sent,grant}=reminderFixture();
+  const f=await releaseWorksite(options);
+  await grant(f,'owner','stage');
+  await releaseStageStep(f,'worker','拆改','apply');
+  assert.ok((await releaseTasks(f,'manager')).some(t=>t.kind==='stage' && t.id==='拆改'));
+  await releaseStageStep(f,'manager','拆改','submit');
+  assert.ok((await releaseTasks(f,'owner')).some(t=>t.kind==='stage' && t.review));
+  assert.equal(sent[0]?.touser,'owner');
+  await grant(f,'owner','material');
+  await releaseStageStep(f,'owner','拆改','accept');
+  await grant(f,'owner','stage');
+  await releaseStageStep(f,'worker','砌墙','apply');
+  await releaseStageStep(f,'manager','砌墙','submit');
+  const masonry=(await releaseTasks(f,'owner')).find(t=>t.id==='砌墙');
+  assert.ok(masonry?.review && sent[1]?.page.endsWith(masonry.key));
+  options.fail=true;
+  const batch=await releaseMaterial(f,'manager','add');
+  const {page,phone}=await releaseHome(f,'owner');
+  const task=page.data.tasks.find(t=>t.kind==='material' && t.id===batch.id);
+  assert.ok(task);
+  assert.equal(sent[2]?.touser,'owner');
+  assert.deepEqual(sent.map(p=>p.templateId),['synthetic-stage','synthetic-stage','synthetic-material']);
+  let route;phone.api.navigateTo=({url})=>{route=url;};
+  await page.openTask(completionTap({key:task.key}));assert.ok(route.includes('batchId='+batch.id));
+  await releaseMaterial(f,'owner','confirm',batch.id);
+  assert.equal((await releaseTasks(f,'owner')).some(t=>t.id===batch.id),false);
+  f.entry.mode='readOnly';
+  await assert.rejects(grant(f,'owner','invite'));
+  f.entry.mode='active';
+  f.env.db.data.project_members[f.memberKey('owner')].status='removed';
+  await assert.rejects(f.call('owner','listReleaseTasks'));
+});
+
+test('正式上线四批 14：已确认未开工由业主同意取消，开工后走结算保留原版',async()=>{
+  const f=await releaseWorksite();
+  const open=(who,id)=>releasePhone(f,who).open('extras',{id,work:who==='worker'?'1':'0'});
+  for(const started of [false,true]){
+    const add=await open('manager');
+    extraStart(add,'add');fillExtra(add);await extraDocument(add,f.env);await add.save();
+    assert.equal(add.data.error,'');
+    const id=add.data.extra.id;
+    await extraDecision(await open('owner',id),'approve');
+    await extraAssign(await open('manager',id),f.userId('worker'),'2026-12-08');
+    const worker=await open('worker',id);
+    assert.doesNotMatch(JSON.stringify(worker.data.extra),/报价|20000|price|\.pdf/);
+    if(started){
+      await extraDecision(worker,'start');
+      const manager=await open('manager',id);
+      assert.ok(!manager.data.extra.actions.includes('requestCancel'));
+      extraStart(manager,'settle');
+      for(const [key,value] of Object.entries({actual:'65.20',quantity:'一个底盒',note:'现场确认'}))
+        manager.input({...completionTap({key}),detail:{value}});
+      await manager.save();assert.equal(manager.data.error,'');
+    }else await extraDecision(await open('manager',id),'requestCancel','开工前取消');
+    assert.ok((await releaseTasks(f,'owner')).some(t=>t.kind==='extra' && t.id===id));
+    const owner=await open('owner',id);
+    await extraDecision(owner,started?'acceptSettlement':'acceptCancel');
+    assert.equal(owner.data.extra.status,started?'terminated':'cancelled');
+    assert.equal(owner.data.extra.history[0].proposal.price.total,20000);
+    assert.ok(!(await releaseTasks(f,'worker')).some(t=>t.id===id));
+  }
+});
+test('正式上线四批 16：报工已发布不再提醒，撤册不投递，默认无模板仍可办理',async()=>{
+  const normal=await releaseWorksite();
+  const standard=await normal.call('manager','listReleaseTasks');
+  assert.equal(standard.subscriptions.length,0);
+  await assert.rejects(normal.call('manager','setReleaseSubscription',{kind:'invite',accepted:true,
+    templateId:'synthetic-invite',requestId:'synthetic-no'}));
+  const {options,sent,grant}=reminderFixture();
+  const f=await releaseWorksite(options);
+  await assert.rejects(grant(f,'worker','material'));
+  const {scheduleId}=await f.call('manager','createSchedule',{requestId:'schedule',form:releasePlan(f)});
+  const binding={requestId:'today',scheduleId,scheduleVersion:1,trade:'拆改'};
+  const media=await f.photos('worker',binding,false);
+  await f.call('worker','publishSiteRecord',{...binding,media,location:'厨房',note:'合成当日报工'});
+  assert.ok(!(await releaseTasks(f,'worker')).some(t=>t.kind==='daily'));
+  await grant(f,'worker','daily');
+  options.clock=new Date('2026-12-08T09:00:00Z');
+  await f.env.service.runReminders();assert.equal(sent.length,0);
+  options.clock=new Date('2026-12-10T09:00:00Z');
+  assert.ok((await releaseTasks(f,'worker')).some(t=>t.kind==='daily'));
+  f.env.db.data.project_members[f.memberKey('worker')].status='removed';
+  await f.env.service.runReminders();assert.equal(sent.length,0);
+});
+
+function finishReleaseFixture(f) {
+  const project=f.env.db.data.projects[f.projectId];
+  Object.assign(project,{status:'completed',completedAt:'2026-12-08T01:00:00.000Z',completionStatus:'passed',
+    completionVersion:1,scheduleWriteMode:'maintenance',aftercareWriteMode:'ready'});
+  return project;
+}
+test('正式上线五批 17：完工后另立报修、管家跟进、业主确认、撤权与原竣工结论',async()=>{
+  const f=await releaseWorksite();
+  await assert.rejects(f.call('owner','getWarranty'),{code:'WARRANTY_PROJECT_ACTIVE'});
+  const original=clone(finishReleaseFixture(f));
+  const open=(who,id)=>releasePhone(f,who).open('warranty',{id});
+  const form=await open('owner');assert.equal(form.data.acceptsMedia,false);
+  warrantyForm(form,'合成售后');await form.save();
+  assert.equal(form.data.error,'');
+  const id=form.data.warranty.id;
+  const {page,phone}=await releaseHome(f,'manager');
+  const task=page.data.tasks.find(t=>t.id===id && t.kind==='warranty');
+  assert.ok(task);
+  let url;phone.api.navigateTo=r=>{url=r.url;};await page.openTask(completionTap({key:task.key}));
+  assert.ok(url.includes('warranty/index') && url.includes(id));
+  const manager=await open('manager',id);
+  await warrantyAction(manager,'follow','重新紧固');
+  assert.ok((await releaseTasks(f,'owner')).some(t=>t.id===id));
+  const owner=await open('owner',id);
+  await warrantyAction(owner,'close','恢复正常');
+  assert.equal(owner.data.warranty.status,'closed');assert.equal(owner.data.warranty.history.length,3);
+  assert.deepEqual(f.env.db.data.projects[f.projectId],original);
+  f.entry.mode='readOnly';
+  assert.equal((await open('owner',id)).data.actions.length,0);
+  await assert.rejects(f.call('owner','saveWarranty',{operation:'report'}));
+  f.env.db.data.project_members[f.memberKey('owner')].status='removed';
+  await assert.rejects(f.call('owner','getWarranty',{warrantyId:id}));
+});
+
+test('正式上线五批 17：档案限定负责人、分段校验、停写撤权、期满决定留痕',async()=>{
+  const f=await releaseWorksite({archive:true,readMedia:async()=>null});
+  const project=finishReleaseFixture(f);
+  const form=await releasePhone(f,'owner').open('warranty');
+  warrantyForm(form,'合成售后');await form.save();
+  const db=f.env.db.data;
+  for(const who of ['manager','worker','owner'])
+    await assert.rejects(f.call(who,'exportProjectArchive'),{code:'NO_ACCESS'});
+  const info=await f.call('lead','exportProjectArchive');
+  const {archiveId}=info;
+  assert.match(info.filename,/合成全流程项目\+2026-12-08\.zip$/);
+  const get=()=>f.call('lead','readArchivePart',{archiveId,index:0});
+  const bytes=Buffer.from((await get()).base64,'base64');
+  assert.equal(sha256(bytes),info.sha256);
+  for(const name of ['项目总报告.pdf','项目明细.xlsx','全景链接清单.txt','合成售后']) assert.ok(bytes.includes(Buffer.from(name)),name);
+  await assert.rejects(f.call('manager','readArchivePart',{archiveId,index:0}),{code:'NO_ACCESS'});
+  await assert.rejects(f.call('lead','decideArchive',{decision:'retain',version:project.version}),{code:'BAD_INPUT'});
+  f.entry.mode='readOnly';await assert.rejects(get(),{code:'NO_ACCESS'});f.entry.mode='active';
+  db.project_archive_parts[archiveId+'_0'].base64='AA==';
+  await assert.rejects(get(),{code:'ARCHIVE_FILE_UNAVAILABLE'});
+  f.day('2031-12-08');await assert.rejects(get(),{code:'ARCHIVE_EXPIRED'});
+  await f.call('lead','decideArchive',{decision:'retain',version:project.version});
+  assert.equal(f.env.db.data.projects[f.projectId].archiveDecision.kind,'retain');
+  assert.equal(Object.values(f.env.db.data.audit_events).filter(r=>r.action==='decideArchive').length,1);
+  const {tier}=require('../cloudfunctions/memberAccess/release-archive');
+  assert.equal(tier('2024-02-29T03:00:00Z',new Date('2025-02-27T16:00:00Z')),'归档期');
+});
+
+test('正式上线五批 17：49 MiB 分段流式生成，原始字节和整包摘要一致',async()=>{
+  const {writer}=require('../cloudfunctions/memberAccess/release-archive');
+  const digest=require('node:crypto').createHash('sha256');
+  let count=0,bytes=0;
+  const pack=writer({archiveId:'archive_synthetic',exportedAt:'2026-12-11T00:00:00Z',authorize:async()=>{},
+    add:async(name,row)=>{
+      const data=Buffer.from(row.base64,'base64');
+      assert.ok(data.length<=384*1024);assert.equal(row.index,count++);
+      assert.equal(sha256(data),row.sha256);digest.update(data);bytes+=data.length;
+    }});
+  for(let i=0;i<49;i++) await pack.file('影像/'+i+'.jpg',Buffer.alloc(1024*1024,i));
+  const out=await pack.finish({table:{施工:[['内容']]},summary:[],project:{name:'合成大包'},panorama:[]});
+  assert.ok(bytes>49*1024*1024 && count>130);assert.equal(out.bytes,bytes);
+  assert.equal(out.sha256,digest.digest('hex'));assert.equal(out.names.length,52);
+});
+
+test('正式上线五批 17：负责人从正式首页核对下载，离页清理，缺件不出具档案',async()=>{
+  const f=await releaseWorksite({archive:true,readMedia:async()=>null});
+  finishReleaseFixture(f);
+  const {phone,page}=await releaseHome(f,'lead');
+  let saved,sent=0,removed=0;
+  phone.api.getFileSystemManager=()=>({
+    mkdirSync(){},writeFileSync(p,b){saved=Buffer.from(b);},
+    appendFileSync(p,b){saved=Buffer.concat([saved,Buffer.from(b)]);},
+    readFileSync(p,encoding,start,size){return saved.subarray(start,start+size);},
+    rmdirSync(){removed++;saved=null;}
+  });
+  phone.api.shareFileMessage=()=>{sent++;};
+  assert.equal(page.data.project.canExport,true);
+  await page.exportArchive();assert.ok(page.data.archiveReady,page.data.error);
+  assert.equal(sent,0);assert.equal(saved.readUInt32LE(0),0x04034b50);
+  await page.shareArchive();assert.equal(sent,1);
+  f.entry.mode='readOnly';
+  await page.shareArchive();assert.equal(sent,1);assert.equal(removed,1);assert.equal(saved,null);
+  f.entry.mode='active';
+  const db=f.env.db.data;
+  db.site_records={sr_lost:{_id:'sr_lost',projectId:f.projectId,media:[{id:'missing',mediaType:'image'}]}};
+  await assert.rejects(f.call('lead','exportProjectArchive'),{code:'ARCHIVE_FILE_UNAVAILABLE'});
+  assert.equal(Object.keys(db.project_archive_exports).length,1);
+});
+
+test('正式上线五批 18：独立加密快照逐件回读、拒绝损坏与原地恢复、如实判定两项目标',async()=>{
+  const {collections,backup,restore}=require('../local/release-recovery.cjs');
+  const data=Buffer.from('synthetic-original'),key=require('node:crypto').randomBytes(32);
+  const db=Object.fromEntries(collections.map(n=>[n,[]]));
+  db.projects.push({_id:'p',ownerUserId:'u'});db.users.push({_id:'u'});
+  db.project_members.push({_id:'m',projectId:'p',userId:'u'});
+  db.site_records.push({_id:'s',projectId:'p',media:[{id:'a'}]});
+  db.media_assets.push({_id:'a',projectId:'p',status:'confirmed',recordId:'s',finalFileID:'file',
+    frozen:{sha256:sha256(data),length:data.length}});
+  const store=new Map(),source='synthetic-origin',checkpoint='2026-12-10T00:00:00Z';
+  const input={key,snapshot:{source,checkpoint,db},readObject:async()=>data,
+    writeExclusive:async(k,v)=>{assert.ok(!store.has(k));store.set(k,v);}};
+  const {id}=await backup(input);
+  for(const bytes of store.values()) assert.ok(!bytes.includes(data));
+  const make=()=>{
+    const dest=new Map();
+    return {name:'synthetic-empty',isolated:true,empty:()=>!dest.size,
+      putCollection:(k,v)=>dest.set(k,clone(v)),readCollection:k=>dest.get(k),
+      putObject:(k,v)=>dest.set(k,Buffer.from(v)),readObject:k=>dest.get(k)};
+  };
+  const incidentAt='2026-12-10T01:00:00Z';
+  const opts={source,id,key,read:k=>store.get(k),incidentAt,now:()=>Date.parse(incidentAt)+86400000};
+  const target=make(), report=await restore({...opts,target});
+  assert.ok(report.withinTarget);assert.equal(report.objects,1);assert.equal(report.collections,collections.length);
+  assert.deepEqual(target.readObject('file'),data);
+  await assert.rejects(restore({...opts,target}),/独立空/);
+  await assert.rejects(restore({...opts,target:{...make(),name:source}}),/独立空/);
+  await assert.rejects(restore({...opts,target:make(),key:Buffer.alloc(32)}));
+  for(const late of [{incidentAt:'2026-12-10T01:00:01Z'},{now:()=>Date.parse(incidentAt)+86400001}])
+    assert.equal((await restore({...opts,...late,target:make()})).withinTarget,false);
+  await assert.rejects(restore({...opts,target:{...make(),readObject:()=>Buffer.from('bad')}}),/影像损坏/);
+  const object=[...store.keys()].find(k=>!k.endsWith('manifest'));
+  store.get(object)[30]^=1;
+  const blank=make();await assert.rejects(restore({...opts,target:blank}));assert.ok(blank.empty());
+  delete db.issues;await assert.rejects(backup(input),/集合缺失/);
+  const {operationalAlerts}=require('../local/release-recovery.cjs');
+  const health={now:incidentAt,lastVerifiedCheckpoint:checkpoint,lastBackupSucceeded:true,
+    restoreDrill:{isolated:true,withinTarget:true,coreAccessVerified:true},quota:{used:1,limit:2},errors:0};
+  assert.deepEqual(operationalAlerts(health),[]);
+  assert.deepEqual(operationalAlerts({...health,now:'2026-12-10T01:00:01Z'}),['BACKUP_AT_RISK']);
+  assert.equal(operationalAlerts({}).length,4);
+});
+
+test('正式上线五批 19：拒绝隐私授权不打开相机或文件，仍能查阅，指引可重试',async()=>{
+  const f=await releaseWorksite(),phone=releasePhone(f,'owner');
+  let picks=0,contracts=0;
+  phone.api.requirePrivacyAuthorize=({fail})=>fail();
+  for(const method of ['chooseMedia','chooseMessageFile']) {
+    phone.api[method]=async()=>++picks;
+    await assert.rejects(phone.app.choose(method,{}),/隐私保护指引/);
+  }
+  assert.equal(picks,0);
+  const page=await phone.open('home');
+  assert.equal(page.data.projects.length,1);
+  page.privacy();assert.match(page.data.error,/暂时无法打开/);
+  phone.api.openPrivacyContract=()=>++contracts;page.privacy();assert.equal(contracts,1);
+  phone.api.requirePrivacyAuthorize=({success})=>success();
+  await phone.app.choose('chooseMessageFile',{});assert.equal(picks,1);
+  const files=require('../scripts/build-release.cjs').buildFiles();
+  for(const [path,code] of Object.entries(files)) if(path.endsWith('.js'))
+    assert.doesNotMatch(code,/wx\.(chooseMedia|chooseMessageFile)\s*\(/,path);
+  assert.equal(JSON.parse(files['miniprogram/sitemap.json']).rules[0].action,'disallow');
+});
+
+test('正式上线五批 10、16：双端核对存储条件，配置草案无发信权限副作用，正式拒用合成模板',async()=>{
+  const {buildFunctions,reminderCandidate}=require('../scripts/build-release.cjs');
+  const source=buildFunctions();
+  assert.equal(source['releaseMemberAccess/site-media-access.js'],source['releaseSiteMedia/access.js']);
+  const {releaseStorageReady}=require('../cloudfunctions/memberAccess/site-media-access');
+  const config={enabled:true,release:{region:'ap-shanghai'},envId:'synthetic',bucket:'synthetic',
+    probeBinarySha256:'a'.repeat(64),platform:{forbidOverwriteVerified:true,rulesVerified:true,
+      tempUrlHostVerified:true,imageParamsVerified:true,tempUrlHostAllowlist:['synthetic.invalid']}};
+  assert.ok(releaseStorageReady(config));
+  for(const k of Object.keys(config.platform))
+    assert.equal(releaseStorageReady({...config,platform:{...config.platform,[k]:false}}),false);
+  assert.equal(releaseStorageReady({...config,enabled:false}),false);
+  const {options}=reminderFixture(),templates=options.config.templates;
+  assert.throws(()=>reminderCandidate(templates,'formal'),/模板/);
+  const out=reminderCandidate(templates,'trial');
+  assert.equal(out.notifications.enabled,false);
+  assert.equal(out.functionConfig.triggers[0].name,'releaseDailyReminders');
+  assert.deepEqual(out.functionConfig.permissions.openapi,['subscribeMessage.send']);
+  assert.ok(!source['releaseMemberAccess/config.json']);
+  options.config.state='formal';
+  const f=await releaseWorksite(options);
+  assert.deepEqual((await f.call('worker','listReleaseTasks')).subscriptions,[]);
+});
 
 test('拆改三机专用：六个预定对象分两人上传，其他媒体维持关闭，主业主通过', async t => {
   let trial;
@@ -4965,7 +6346,9 @@ async function pilotStageFixture(t, options = {}) {
   input(ownerPage, 'managerNumber', managerPage.data.bindingNumber);
   await ownerPage.assignManager();
   const lead = await open(manager, pilotId);
-  for (const [who, role, trade] of [[primary, '主业主'], [worker, '师傅', '拆改'], [mason, '师傅', '泥瓦']]) {
+  const roster = options.singleDemolition ? [[worker, '师傅', '拆改']] :
+    [[primary, '主业主'], [worker, '师傅', '拆改'], [mason, '师傅', '泥瓦']];
+  for (const [who, role, trade] of roster) {
     env.setOpenid(manager);
     lead.changeRole({ detail: { value: lead.data.roleOptions.indexOf(role) } });
     if (trade) lead.changeTrade({ detail: { value: lead.data.tradeOptions.indexOf(trade) } });
@@ -5028,6 +6411,105 @@ async function pilotStageFixture(t, options = {}) {
     at: next => { time = next; }, onReceive: fn => { beforeReceive = fn; }, blockReceive: fn => { block = fn; },
     afterReceive: fn => { afterReceive = fn; } };
 }
+
+for (const pathName of ['直接通过', '管家退回', '主业主退回']) test('拆改独立模拟：负责人兼主业主，' + pathName, async t => {
+  const f = await pilotStageFixture(t, { singleDemolition: true });
+  const { env, owner, manager, worker, open, openStage, form, input, tap, direct, whoId, rows, counts } = f;
+  const name = '拆改';
+  const project = () => env.db.data.projects[pilotId];
+  // 内存库会按需创建空集合，只比较同名旧项目的全部实际文档及所属集合。
+  const legacyDocs = () => Object.entries(env.db.data).flatMap(([table, records]) =>
+    Object.values(records).filter(row => row.projectId === f.legacy || row._id === f.legacy).map(row => [table, row]));
+  const original = clone(legacyDocs());
+  assert.ok(original.length > 0);
+  f.enable();
+  const steps = [];
+  async function act(who, action, note) {
+    const page = await openStage(who, name);
+    assert.equal(page.data.cloudActions[action], true, action);
+    if (action === 'submit') assert.equal(page.data.checks.length, 5);
+    if (action === 'accept' || action === 'reject') {
+      assert.equal(page.data.canDecide, true);
+      const previous = page.data.stage.history.slice(-2);
+      assert.deepEqual(previous.map(row => row.media.length), [3, 3]);
+      for (const row of previous) for (const photo of row.media) {
+        await page.openCloudMedia(tap({ version: row.version, id: photo.id }));
+        assert.ok(env.previews.at(-1).current.includes(env.db.data.media_assets[photo.id].finalCloudPath));
+      }
+    }
+    await form(page, action, note);
+    await page.submit(tap({ action }));
+    steps.push([action, whoId(who), who === worker ? '师傅' : who === manager ? '管家' : '主业主']);
+    assert.equal(page.data.stage.version, steps.length, page.data.error);
+    page.onUnload();
+  }
+
+  await act(worker, 'apply', '模拟拆改完成');
+  const first = clone(rows(name)[0]);
+  assert.ok(!project().primaryOwnerUserId);
+  assert.equal((await open(owner, pilotId)).data.selectedProject.roleText, '负责人');
+  const lead = await open(manager, pilotId);
+  lead.changeRole({ detail: { value: lead.data.roleOptions.indexOf('主业主') } });
+  await lead.createInvitation();
+  assert.ok(lead.data.issuedCode, lead.data.error);
+  const applicant = await open(owner, pilotId);
+  input(applicant, 'invitationCode', lead.data.issuedCode);
+  await applicant.applyInvitation();
+  assert.equal(applicant.data.error, '');
+  await applicant.requestNumber();
+  assert.equal((await open(owner, pilotId)).data.selectedProject.roleText, '负责人');
+  assert.ok(!project().primaryOwnerUserId);
+  env.setOpenid(manager);
+  await lead.loadProjects();
+  assert.equal(lead.data.invitations.length, 1);
+  input(lead, 'applicantNumber', applicant.data.bindingNumber);
+  await lead.approveInvitation(tap({ id: lead.data.invitations[0].id }));
+  assert.equal(lead.data.error, '');
+  const card = await open(owner, pilotId);
+  assert.equal(card.data.selectedProject.roleText, '负责人、主业主');
+  assert.equal(card.data.members.length, 3);
+  assert.deepEqual([project().ownerUserId, project().primaryOwnerUserId], [whoId(owner), whoId(owner)]);
+  await assert.rejects(direct(manager, 'createInvitation', { role: '主业主', trades: [] }), { code: 'OWNER_EXISTS' });
+  assert.deepEqual(rows(name), [first]);
+
+  if (pathName === '管家退回') {
+    await act(manager, 'sendBack', '补清门口垃圾');
+    assert.match((await openStage(worker, name)).data.reworkInstruction, /补清门口垃圾/);
+    await act(worker, 'apply', '已清理并重新拍照');
+  }
+  await act(manager, 'submit', '五项现场检查完成');
+  const before = clone(env.db.data);
+  for (const actor of [worker, manager]) {
+    assert.equal((await openStage(actor, name)).data.canDecide, false);
+    await assert.rejects(direct(actor, 'saveDemolitionAcceptance', { operation: 'accept', expectedVersion: steps.length,
+      requestId: 'synthetic-denied-decision', note: '' }), { code: 'STAGE_STATE_CONFLICT' });
+  }
+  await assert.rejects(direct(owner, 'getDemolitionAcceptance', { projectId: f.legacy }), { code: 'NO_ACCESS' });
+  assert.deepEqual(env.db.data, before);
+  if (pathName === '主业主退回') {
+    await act(owner, 'reject', '门洞尺寸需要复核');
+    assert.match((await openStage(manager, name)).data.reworkInstruction, /门洞尺寸需要复核/);
+    await act(manager, 'arrange', '按交底复核门洞并重新拍照');
+    assert.match((await openStage(worker, name)).data.reworkInstruction, /按交底复核门洞并重新拍照/);
+    await act(worker, 'apply', '已复核门洞并重新拍照');
+    await act(manager, 'submit', '现场复查五项合格');
+  }
+  await act(owner, 'accept', '');
+  const [versions, photos] = { 直接通过: [3, 6], 管家退回: [5, 9], 主业主退回: [7, 12] }[pathName];
+  assert.deepEqual(counts(name), [versions, versions, photos]);
+  assert.deepEqual(rows(name)[0], first);
+  assert.deepEqual(rows(name).map(row => [row.operation, row.userId, row.role]), steps);
+  for (const row of rows(name)) assert.equal(auditRows(env, 'stageAcceptance.' + row.operation).filter(a =>
+    a.projectId === pilotId && a.after.version === row.version && a.actorUserId === row.userId && a.actorRole === row.role).length, 1);
+  assert.equal(new Set(rows(name).flatMap(row => row.media.map(file => env.db.data.media_assets[file.id].frozen.sha256))).size, photos);
+  f.config.stages.writeEnabled = false;
+  for (const who of [owner, manager, worker]) {
+    const page = await openStage(who, name);
+    assert.deepEqual([page.data.stage.version, page.data.stage.status, page.data.cloudWritable], [versions, 'passed', false]);
+  }
+  assert.deepEqual(legacyDocs(), original);
+  t.diagnostic(JSON.stringify({ pathName, members: card.data.members.length, counts: counts(name), previews: env.previews.length }));
+});
 
 test('首个试点两阶段：正常入口连续通过，停写回看两版十二图并验证拒绝边界', async t => {
   const f = await pilotStageFixture(t);
@@ -5358,9 +6840,9 @@ for (const stored of [false, true]) test('首个试点两阶段 R1：' + (stored
     originalObjectAttempts: attempts.filter(row => row.key === original.items[1].cloudPath).length }));
 });
 
-async function pilotStorageEntry(t) {
+async function pilotStorageEntry(t, singleDemolition = false) {
   const bucket = 'synthetic-pilot-1234567890';
-  const f = await pilotStageFixture(t, { mediaBucket: bucket });
+  const f = await pilotStageFixture(t, { mediaBucket: bucket, singleDemolition });
   const { env } = f;
   const { EventEmitter } = require('node:events');
   const { createRequire } = require('node:module');
@@ -5368,11 +6850,12 @@ async function pilotStorageEntry(t) {
   const otherHost = 'synthetic-other-1234567890.cos.ap-shanghai.myqcloud.com';
   const config = { ...env.boundaries.config, readIdleTimeoutMs: 35, readTotalTimeoutMs: 200,
     platform: { ...env.boundaries.config.platform, tempUrlHostAllowlist: [host, otherHost] } };
-  const links = [], gets = [], posts = [], received = [];
+  const links = [], gets = [], posts = [], received = [], postDeadlines = [];
   let linkFault, getFault, receiveFault;
   const sdk = {
     init() {}, database: () => env.db,
     getWXContext: () => ({ APPID, OPENID: env.currentOpenid(), ENV: TARGET_ENV }),
+    uploadFile() { assert.fail('受控验收照片不应调用 SDK 通用上传'); },
     async getTempFileURL({ fileList: [{ fileID }] }) {
       links.push(fileID);
       if (linkFault === 'throw') throw Object.assign(new Error('synthetic SDK timeout'), { code: 'ETIMEDOUT' });
@@ -5400,6 +6883,28 @@ async function pilotStorageEntry(t) {
       queueMicrotask(() => { deliver(res); res.emit('data', body); res.emit('end'); });
       return req;
     } }
+  };
+  if (singleDemolition) sdk.probeDeps = {
+    fsImpl: {
+      lstatSync: () => ({ isFile: () => true, isSymbolicLink: () => false, size: PROBE_BINARY.length }),
+      openSync: () => 1,
+      readSync: (_, buffer) => {
+        if (sdk.probeDeps.binaryRead) { sdk.probeDeps.binaryRead = false; return 0; }
+        sdk.probeDeps.binaryRead = true;
+        return PROBE_BINARY.copy(buffer);
+      },
+      closeSync() {}, mkdtempSync: name => name + 'synthetic',
+      writeFileSync() {}, unlinkSync() {}, rmdirSync() {}
+    },
+    spawnImpl() {
+      const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true });
+      queueMicrotask(() => {
+        child.stdout.emit('data', Buffer.from(JSON.stringify({ format: { format_name: 'image2' },
+          streams: [{ codec_type: 'video', codec_name: 'mjpeg', width: 100, height: 100 }] })));
+        child.emit('close', 0, null);
+      });
+      return child;
+    }
   };
   const clock = t.mock.timers;
   clock.enable({ apis: ['Date'], now: NOW.getTime() });
@@ -5429,11 +6934,13 @@ async function pilotStorageEntry(t) {
       assert.equal(fields.get('Content-MD5'), crypto.createHash('md5').update(bytes).digest('base64'));
       assert.equal(fields.get('x-cos-forbid-overwrite'), 'true');
       posts.push(key);
+      postDeadlines.push(Date.parse(policy.expiration));
       const fault = receiveFault?.(key);
       const status = Date.now() >= Date.parse(policy.expiration) ? 410 : fault === 'refused' ? 403 :
         env.storage.objects.has(key) ? 409 : 204;
       if (status === 204 && fault !== 'missing-without-reply') {
-        const asset = Object.values(env.db.data.media_assets).find(row => (row.tempCloudPath ?? row.cloudPath) === key);
+        const asset = Object.values(env.db.data.media_assets).find(row =>
+          (row.tempCloudPath ?? row.cloudPath) === key || row.finalCloudPath === key);
         env.storage.objects.set(key, { bytes: bytes.length, receivedBytes: bytes, contentType: 'image/jpeg', openid: asset.ownerOpenid });
         received.push({ key, bytes });
       }
@@ -5460,8 +6967,332 @@ async function pilotStorageEntry(t) {
   };
   const read = (who, stage) => require('../miniprogram/utils/stage-cloud').read(pilotId, f.whoId(who), stage, true);
   const trace = () => [links.length, gets.length, posts.length, received.length, env.boundaries.writeFinalCalls.length];
-  return { ...f, at, main, loadMain, read, trace, links, gets, posts, received,
+  return { ...f, at, main, loadMain, read, trace, links, gets, posts, received, postDeadlines, sdk, mediaConfig: config,
     readFault: (link, get) => { linkFault = link; getFault = get; }, receiveFault: fn => { receiveFault = fn; } };
+}
+
+test('验收页阶段参数只解码一次，错误编码和未知阶段不发起读取', async () => {
+  const env = setup();
+  for (const [input, expected] of [[undefined, '拆改'], ['拆改', '拆改'], [encodeURIComponent('砌墙'), '砌墙']]) {
+    const page = loadPage('stage-acceptance/stage-acceptance.js');
+    page.onLoad({ mode: 'pilot', stage: input });
+    assert.equal(page.data.stageName, expected);
+  }
+  for (const stage of ['%E6%8B', encodeURIComponent(encodeURIComponent('拆改')), '未知阶段']) {
+    const page = loadPage('stage-acceptance/stage-acceptance.js');
+    page.onLoad({ mode: 'pilot', stage });
+    await page.refresh();
+    assert.equal(page.data.error, '无法识别验收阶段。');
+  }
+  assert.equal(env.calls.length, 0);
+});
+
+async function singleDemolitionCandidate(t, caseName, windowMinutes = 10) {
+  const f = await pilotStorageEntry(t, true);
+  const { env, owner, worker, sdk, tap } = f;
+  const project = env.db.data.projects[pilotId];
+  const scheduleId = 's_' + '6'.repeat(32);
+  project.pilotFirstScheduleId = scheduleId;
+  await env.db.collection('schedules').add({ data: {
+    _id: scheduleId, projectId: pilotId, status: 'active', stage: '拆改', trade: '拆改', version: 1,
+    workerUserId: f.whoId(worker), startDate: '2026-11-06', endDate: '2026-11-07', restDays: [],
+    content: '合成全屋拆改', createdAt: NOW.toISOString()
+  } });
+  const endsAtMs = NOW.getTime() + windowMinutes * 60000;
+  const out = path.resolve(process.env.TEAM_TRIAL_SINGLE_DEMOLITION_OUT, caseName);
+  const front = path.join(out, 'front');
+  const appRoot = path.join(front, 'miniprogram');
+  const app = path.resolve(__dirname, '..');
+  const baseZip = path.resolve(app, '../artifacts/C-rectification-packages-a8c5a3d-20261126/memberAccess-rollback-20261122.zip');
+  const specPath = path.join(out, 'synthetic.json');
+  const { envId, bucket, platform, probeBinarySha256, probeBinaryExpectedSize } = f.mediaConfig;
+  fs.mkdirSync(out);
+  const spec = { projectId: pilotId, ownerUserId: f.whoId(owner), workerUserId: f.whoId(worker), scheduleId,
+    endsAtMs, writeEnabled: true, envId, bucket, platform, probeBinarySha256, probeBinaryExpectedSize, probeBinaryPath: '/synthetic/probe' };
+  fs.writeFileSync(specPath, JSON.stringify(spec));
+  const { execFileSync } = require('node:child_process');
+  const build = (program, args) => execFileSync(program, args, { cwd: app, encoding: 'utf8' });
+  build(process.execPath, ['scripts/build-team-trial.cjs', front, '--demolition-apply', pilotId]);
+  const zipDir = path.join(out, 'functions');
+  build('python', ['scripts/package-single-demolition.py', specPath, zipDir]);
+  const { mainFromZip } = require('./team-trial-zip-fixture.cjs');
+  const memberZip = path.join(zipDir, 'memberAccess.zip'), mediaZip = path.join(zipDir, 'siteMedia.zip');
+  const runtimeEnv = process.env.TCB_ENV;
+  process.env.TCB_ENV = TARGET_ENV;
+  t.after(() => {
+    if (runtimeEnv === undefined) delete process.env.TCB_ENV;
+    else process.env.TCB_ENV = runtimeEnv;
+  });
+  env.db.command.set = sdkSetField;
+  let memberMain = mainFromZip(memberZip, sdk), mediaMain = mainFromZip(mediaZip, sdk);
+  const send = (who, action, fields = {}, functionName = 'memberAccess') => {
+    env.setOpenid(who);
+    return (functionName === 'memberAccess' ? memberMain : mediaMain)({
+      action, projectId: pilotId, expectedActor: f.whoId(who), ...fields
+    });
+  };
+  let dropSave = false;
+  wx.cloud.callFunction = async ({ name, data }) => {
+    env.calls.push({ name, data });
+    const result = await (name === 'memberAccess' ? memberMain : mediaMain)(data);
+    if (dropSave && data.action === 'pilot:saveDemolitionAcceptance' && result.ok) {
+      dropSave = false;
+      throw Object.assign(new Error('synthetic response timeout'), { code: 'TIMEOUT' });
+    }
+    return { result };
+  };
+  async function projectCard(who, root = appRoot) {
+    env.setOpenid(who);
+    const page = loadPage('access/access.js', root);
+    page.onLoad({});
+    await page.onShow();
+    await page.selectProject(tap({ id: pilotId }));
+    assert.equal(page.data.selectedProject?.id, pilotId, page.data.error);
+    assert.equal(page.data.error, '');
+    return page;
+  }
+  async function openApply() {
+    const list = await projectCard(worker);
+    assert.deepEqual(Array.from(list.data.pilotStages, row => row.name), ['拆改']);
+    list.openPilotStage(tap({ stage: '拆改' }));
+    const route = new URL(env.navigations.at(-1), 'https://synthetic.local');
+    assert.equal(route.pathname, '/pages/stage-acceptance/stage-acceptance');
+    const page = loadPage('stage-acceptance/stage-acceptance.js', appRoot);
+    // 微信可能把原始百分号编码传给 onLoad，URLSearchParams 会提前解码。
+    const rawOptions = Object.fromEntries(route.search.slice(1).split('&').map(pair => pair.split('=')));
+    page.onLoad(rawOptions);
+    await page.refresh();
+    assert.equal(page.data.error, '');
+    assert.equal(page.data.stageName, '拆改');
+    return page;
+  }
+  const read = () => require(path.join(appRoot, 'utils/stage-cloud.js')).read(pilotId, f.whoId(worker), '拆改', true);
+  function stopWrites() {
+    const stopped = path.join(out, 'stopped');
+    fs.writeFileSync(specPath, JSON.stringify({ ...spec, writeEnabled: false }));
+    build('python', ['scripts/package-single-demolition.py', specPath, stopped]);
+    memberMain = mainFromZip(path.join(stopped, 'memberAccess.zip'), sdk);
+    mediaMain = mainFromZip(path.join(stopped, 'siteMedia.zip'), sdk);
+  }
+  function restoreDaily() {
+    const daily = path.join(out, 'daily');
+    const readZip = path.join(out, 'daily.zip');
+    build(process.execPath, ['scripts/build-team-trial.cjs', daily, '--record-read', pilotId]);
+    build('python', ['scripts/package-team-trial-list.py', baseZip, readZip, '--record-read-project', pilotId]);
+    memberMain = mainFromZip(readZip, sdk);
+    return path.join(daily, 'miniprogram');
+  }
+  return { ...f, scheduleId, endsAtMs, projectCard, openApply, read, send, stopWrites, restoreDaily,
+    dropSaveReply: () => { dropSave = true; }, fingerprints: [memberZip, mediaZip].map(file => sha256(fs.readFileSync(file))) };
+}
+
+if (process.env.TEAM_TRIAL_SINGLE_DEMOLITION_OUT) {
+test('单笔拆改候选：原号接续、已写丢回执、停写核对与日常两日回看', async t => {
+  const f = await singleDemolitionCandidate(t, 'apply', 50);
+  const { env, worker, manager, counts, rows, tap } = f;
+  const dates = ['2026-11-06', '2026-11-07'];
+  env.db.data.site_records = Object.fromEntries(dates.map((date, index) => {
+    const _id = 'sr_daily_' + index;
+    return [_id, { _id, date, projectId: pilotId, kind: 'worker', publishedAt: date + 'T02:00:00.000Z',
+      authorUserId: f.whoId(worker), actorRole: '师傅', location: '全屋', note: '合成日报 ' + date,
+      scheduleSnapshot: { trade: '拆改', workerUserId: f.whoId(worker) }, media: [0, 1, 2].map(photo => ({
+        id: `${_id}_photo_${photo}`, mediaType: 'image', capturedAt: date + 'T01:00:00.000Z',
+        finalFileID: `cloud://${TARGET_ENV}.${f.mediaConfig.bucket}/synthetic/${_id}/${photo}.jpg`
+      })) }];
+  }));
+  const dailyBefore = clone(env.db.data.site_records);
+  const before = [counts('拆改'), counts('砌墙'), Object.keys(env.db.data.project_members).length];
+  const page = await f.openApply();
+  assert.equal(page.data.canApply, true);
+  await f.form(page, 'apply', '合成全屋拆改完工申请');
+  const picks = env.picks.length;
+  assert.deepEqual(env.picks.slice(-3).map(pick => pick.source), ['camera', 'camera', 'camera']);
+  await page.capture(tap({ type: 'image' }));
+  assert.equal(env.picks.length, picks);
+  assert.equal(page.data.media.length, 3);
+  f.receiveFault(key => key.startsWith('temp/') ? 'stored-without-reply' : undefined);
+  await page.submit(tap({ action: 'apply' }));
+  const original = f.read();
+  assert.equal(original.items[0].phase, 'sending');
+  assert.equal(f.read().requestId, original.requestId);
+  assert.deepEqual(counts('拆改'), [0, 0, 0]);
+  f.receiveFault(undefined);
+  page.onUnload();
+  const resume = await f.openApply();
+  assert.equal(resume.data.hasPending, true);
+  assert.equal(resume.data.canDiscard, false);
+  f.readFault('throw');
+  await resume.continueCloud();
+  assert.equal(f.read().requestId, original.requestId);
+  assert.equal(f.read().items[0].phase, 'sending');
+  assert.equal(f.posts.length, 1);
+  f.readFault();
+  f.at(NOW.getTime() + 31 * 60000);
+  // Delay the app's read after the lost business response until the window closes.
+  const originalPort = wx.cloud.callFunction;
+  let holdRead = false;
+  wx.cloud.callFunction = async args => {
+    if (holdRead && args.data.action === 'pilot:getDemolitionAcceptance') throw new Error('synthetic read unavailable');
+    try { return await originalPort(args); }
+    catch (error) {
+      if (args.data.action === 'pilot:saveDemolitionAcceptance') holdRead = true;
+      throw error;
+    }
+  };
+  f.dropSaveReply();
+  await resume.continueCloud();
+  assert.equal(f.read().requestId, original.requestId);
+  assert.deepEqual(counts('拆改'), [1, 1, 3], JSON.stringify({ error: resume.data.error,
+    calls: env.calls.slice(-7).map(call => call.data.action), phases: f.read()?.items.map(item => item.phase), posts: f.posts.length }));
+  const [row] = rows('拆改');
+  assert.deepEqual([row.requestId, row.version, row.status], [original.requestId, 1, 'applied']);
+  const assets = row.media.map(item => env.db.data.media_assets[item.id]);
+  assert.deepEqual(assets.map(a => [a.stagePhotoSlot, a.recordId, a.frozen.sha256]),
+    original.items.map((item, index) => [index, row._id, item.photoSha256]));
+  assert.deepEqual(f.posts.map(key => key.split('/')[0]), ['temp', 'final', 'temp', 'final', 'temp', 'final']);
+  assert.deepEqual(f.postDeadlines, [NOW.getTime() + 30 * 60000, ...Array(5).fill(f.endsAtMs)]);
+  assert.equal(f.posts.filter(key => key === original.items[0].cloudPath).length, 1);
+  assert.equal(env.storage.uploadCalls.length, 0);
+  assert.deepEqual(env.db.data.site_records, dailyBefore);
+  assert.equal(Object.keys(env.db.data.project_members).length, before[2]);
+  const project = env.db.data.projects[pilotId];
+  const modes = ['scheduleWriteMode', 'issueWriteMode', 'siteRecordWriteMode', 'stageAcceptanceWriteMode'].map(name => project[name]);
+  assert.deepEqual(modes, Array(4).fill('maintenance'));
+  const afterApply = clone(env.db.data);
+  const deniedAfterApply = await f.send(manager, 'pilot:saveDemolitionAcceptance',
+    { operation: 'submit', expectedVersion: 1, requestId: 'synthetic-manager-submit' });
+  assert.equal(deniedAfterApply.code, 'ENTRY_DISABLED');
+  assert.deepEqual(env.db.data, afterApply);
+
+  holdRead = false;
+  f.at(f.endsAtMs);
+  f.stopWrites();
+  const baseline = clone(env.db.data);
+  const mark = f.posts.length;
+  const saveCall = env.calls.find(call => call.data.action === 'pilot:saveDemolitionAcceptance');
+  const replay = await f.send(worker, saveCall.data.action, saveCall.data);
+  assert.deepEqual([replay.ok, replay.requestId, replay.version], [true, original.requestId, 1]);
+  const recovered = await f.openApply();
+  assert.equal(recovered.data.statusText, '待管家现场检查');
+  assert.match(recovered.data.notice, /按原编号核实/);
+  assert.equal(f.read(), null);
+  for (const photo of row.media) await recovered.openCloudMedia(tap({ id: photo.id, version: 1 }));
+  assert.deepEqual(f.links.slice(-3), assets.map(asset => asset.finalFileID));
+  assert.deepEqual(env.db.data, baseline);
+  assert.equal(f.posts.length, mark);
+  const dailyRoot = f.restoreDaily();
+  const daily = await f.projectCard(manager, dailyRoot);
+  assert.equal(daily.data.pilotStages.length, 0);
+  daily.openPilotSchedule();
+  const route = new URL(env.navigations.at(-1), 'https://synthetic.local');
+  assert.equal(route.pathname, '/pages/schedule/schedule');
+  const schedule = loadPage('schedule/schedule.js', dailyRoot);
+  schedule.onLoad(Object.fromEntries(route.searchParams));
+  await schedule.onShow();
+  const linkMark = f.links.length;
+  const previewMark = env.previews.length;
+  for (const [index, date] of dates.entries()) {
+    await schedule.changePilotRecordDate({ detail: { value: date } });
+    const [record] = schedule.data.pilotRecords;
+    assert.equal(record?.id, 'sr_daily_' + index, schedule.data.pilotRecordError);
+    for (const photo of record.media) await schedule.openPilotRecordMedia(tap({ recordId: record.id, mediaId: photo.id }));
+  }
+  assert.deepEqual(f.links.slice(linkMark), Object.values(dailyBefore).flatMap(record => record.media.map(photo => photo.finalFileID)));
+  assert.equal(env.previews.length - previewMark, 6);
+  assert.deepEqual(env.db.data, baseline);
+  assert.equal(counts('砌墙')[0], before[1][0]);
+  t.diagnostic(JSON.stringify({ case: 'apply', counts: [row.version, ...counts('拆改')], status: row.status,
+    photoSlots: assets.map(asset => ({ id: asset._id, sha256: asset.frozen.sha256 })), receiptMatchesOriginal: true,
+    firstPhotoPosts: 1, firstPhotoConfirmedAfterPermitExpired: true, directUploads: 0, tempPosts: 3, finalPosts: 3, cosDeadlineMatches: true,
+    stagePreviews: 3, dailyPreviews: 6, modes, zipSha256: f.fingerprints }));
+});
+
+test('单笔拆改候选：异号争抢、资格、时限和非本窗操作零新增', async t => {
+  const f = await singleDemolitionCandidate(t, 'limits');
+  const { env, worker, manager, owner, send, counts } = f;
+  const bytes = Buffer.alloc(2048, 42);
+  const base = { expectedVersion: 0, operation: 'apply', requestId: 'synthetic-first-apply',
+    photoSlot: 0, clientKey: 'synthetic-first', photoSha256: sha256(bytes),
+    declared: { mediaType: 'image', source: 'camera', contentType: 'image/jpeg', bytes: bytes.length,
+      capturedAt: '2026-11-07 10:00:00', durationSeconds: 0 } };
+  const prepare = 'pilot:prepareDemolitionMedia';
+  const save = 'pilot:saveDemolitionAcceptance';
+  const receive = 'pilot:receiveDemolitionPhoto';
+  const code = async (reply, expected) => assert.equal((await reply).code, expected);
+  const denied = [];
+  async function denies(label, run, expected) {
+    const before = clone(env.db.data), posts = f.posts.length;
+    await code(run(), expected);
+    assert.deepEqual(env.db.data, before, label);
+    assert.equal(f.posts.length, posts, label);
+    denied.push(label);
+  }
+  await denies('第四张', () => send(worker, prepare, { ...base, photoSlot: 3 }), 'BAD_INPUT');
+  await denies('错项目', () => send(worker, prepare, { ...base, projectId: f.legacy }), 'NO_ACCESS');
+  await denies('伪造相册照片', () => send(worker, prepare, { ...base, declared: { ...base.declared, source: 'album' } }), 'BAD_INPUT');
+  await denies('跳过首图抢占第二名额', () => send(worker, prepare, { ...base, photoSlot: 1 }), 'STAGE_STATE_CONFLICT');
+  assert.equal((await f.projectCard(manager)).data.pilotStages.length, 0);
+  for (const [actor, action, payload] of [
+    [manager, save, { operation: 'submit', expectedVersion: 1 }],
+    [manager, save, { operation: 'sendBack', expectedVersion: 1 }],
+    [owner, save, { operation: 'accept', expectedVersion: 2 }],
+    [worker, 'pilot:getMasonryAcceptance', {}], [worker, 'pilot:prepareMasonryMedia', base],
+    [manager, 'pilot:createInvitation', { role: '师傅', trades: ['拆改'] }],
+    [manager, 'pilot:approveInvitation', {}], [manager, 'pilot:removeMember', { userId: f.whoId(worker) }],
+    [worker, 'pilot:requestBindingNumber', {}], [owner, 'pilot:createProject', {}],
+    [manager, 'removeMember', { userId: f.whoId(worker) }]
+  ]) await denies(action + ':' + (payload.operation || ''), () => send(actor, action, payload), 'ENTRY_DISABLED');
+  await denies('错误账号预留', () => send(manager, prepare, base), 'NO_ACCESS');
+  await denies('换账号旧页提交', () => send(manager, prepare, { ...base, expectedActor: f.whoId(worker) }), 'PILOT_ACCOUNT_CHANGED');
+
+  // CloudBase 以唯一文档提交冲突保护首图。替身让同一时刻收到的两个请求依次提交。
+  const transaction = env.db.runTransaction.bind(env.db);
+  let queued = Promise.resolve();
+  env.db.runTransaction = work => {
+    const task = queued.then(() => transaction(work));
+    queued = task.catch(() => {});
+    return task;
+  };
+  const contender = { ...base, requestId: 'synthetic-other-apply', clientKey: 'synthetic-other' };
+  const result = await Promise.all([send(worker, prepare, base), send(worker, prepare, contender)]);
+  assert.equal(result.filter(reply => reply.ok).length, 1);
+  assert.equal(result[1].code, 'STAGE_STATE_CONFLICT');
+  const [permit] = result;
+  assert.equal(Object.keys(env.db.data.media_assets).length, 1);
+  const retry = await send(worker, prepare, base);
+  assert.deepEqual([retry.ok, retry.uploadId, retry.reused], [true, permit.uploadId, true]);
+  await denies('异号预留后续名额', () => send(worker, prepare, { ...contender, photoSlot: 1 }), 'STAGE_STATE_CONFLICT');
+
+  const photo = { ...base, uploadId: permit.uploadId, photoBase64: bytes.toString('base64'), permitGeneration: 0 };
+  const confirm = (who, extra = {}, action = 'confirmSiteMediaUpload') => send(who, action, {
+    mode: 'stageAcceptance', stage: '拆改', stageVersion: 0, operation: 'apply',
+    requestId: base.requestId, uploadId: permit.uploadId, ...extra
+  }, 'siteMedia');
+  const workerMember = () => Object.values(env.db.data.project_members).find(row => row.projectId === pilotId && row.userId === f.whoId(worker));
+  workerMember().status = 'left';
+  await denies('退册收件', () => send(worker, receive, photo), 'NO_ACCESS');
+  await denies('退册固化', () => confirm(worker), 'NO_ACCESS');
+  workerMember().status = 'active';
+  env.db.data.schedules[f.scheduleId].workerUserId = f.whoId(manager);
+  await denies('排工改派', () => send(worker, receive, photo), 'NO_ACCESS');
+  await denies('改派后固化', () => confirm(worker), 'NO_ACCESS');
+  env.db.data.schedules[f.scheduleId].workerUserId = f.whoId(worker);
+  env.db.data.schedules[f.scheduleId].version = 2;
+  await denies('排工变版', () => send(worker, receive, photo), 'NO_ACCESS');
+  env.db.data.schedules[f.scheduleId].version = 1;
+  await denies('异人核对照片', () => confirm(manager, {}, 'getSiteMediaUploadResult'), 'NO_ACCESS');
+  await denies('窄函数砌墙', () => confirm(worker, { stage: '砌墙' }), 'ENTRY_DISABLED');
+  await denies('窄函数日报', () => confirm(worker, { mode: undefined }), 'ENTRY_DISABLED');
+  assert.equal((await send(worker, receive, photo)).ok, true);
+  f.at(f.endsAtMs);
+  await denies('到点第2张准备', () => send(worker, prepare, { ...base, photoSlot: 1 }), 'STAGE_NOT_WRITABLE');
+  await denies('到点收件重试', () => send(worker, receive, photo), 'STAGE_NOT_WRITABLE');
+  await denies('到点固化', () => confirm(worker), 'SITE_RECORD_NOT_WRITABLE');
+  await denies('到点保存', () => send(worker, save, base), 'STAGE_NOT_WRITABLE');
+  assert.deepEqual([...counts('拆改'), ...counts('砌墙'), f.posts.length], [0, 0, 0, 0, 0, 0, 1]);
+  t.diagnostic(JSON.stringify({ case: 'limits', denied, rejectedWrites: 0, rejectedPosts: 0, concurrentWinners: 1,
+    prepared: 1, beforeDeadlineTempPosts: 1, finalPosts: 0, histories: 0, stageAudits: 0, boundPhotos: 0 }));
+});
 }
 
 test('首个试点照片原件：实际入口缺件换发，拆改师傅同页与砌墙管家重进', async t => {
@@ -8921,37 +10752,41 @@ async function registerExtra(f) {
 }
 const extraAudit = env => Object.values(env.db.data.audit_events).filter(row => /^extraWork\./.test(row.action));
 
-async function designFixture() {
-  const env = setup();
-  const ids = await seed(env);
-  ids.designer = await extraIdentity(env, 'openid-designer', '设计师');
-  const { projectId } = ids;
+function designFiles(api = wx) {
   const bytes = new Map(), opened = [], pasted = [], shared = [];
   let next = 0;
-  wx.arrayBufferToBase64 = data => Buffer.from(data).toString('base64');
-  wx.base64ToArrayBuffer = data => Uint8Array.from(Buffer.from(data, 'base64')).buffer;
-  wx.getFileSystemManager = () => ({
+  api.arrayBufferToBase64 = data => Buffer.from(data).toString('base64');
+  api.base64ToArrayBuffer = data => Uint8Array.from(Buffer.from(data, 'base64')).buffer;
+  api.getFileSystemManager = () => ({
     readFileSync: file => Uint8Array.from(bytes.get(file)).buffer,
     copyFile: ({ srcPath, destPath, success }) => { bytes.set(destPath, Buffer.from(bytes.get(srcPath))); success(); },
     unlink: ({ filePath, success }) => { bytes.delete(filePath); success(); },
     writeFile: ({ filePath, data, success }) => { bytes.set(filePath, Buffer.from(data)); success(); },
     appendFile: ({ filePath, data, success }) => { bytes.set(filePath, Buffer.concat([bytes.get(filePath), Buffer.from(data)])); success(); }
   });
-  wx.openDocument = ({ filePath, fileType, success }) => { opened.push([fileType, bytes.get(filePath)]); success(); };
-  wx.previewImage = ({ current }) => { opened.push(['image', bytes.get(current)]); };
-  wx.shareFileMessage = ({ filePath, fileName, success }) => {
+  api.openDocument = ({ filePath, fileType, success }) => { opened.push([fileType, bytes.get(filePath)]); success(); };
+  api.previewImage = ({ current }) => { opened.push(['image', bytes.get(current)]); };
+  api.shareFileMessage = ({ filePath, fileName, success }) => {
     shared.push([fileName, Buffer.from(bytes.get(filePath))]);
     opened.push(['dwg', bytes.get(filePath)]);
     success();
   };
-  wx.setClipboardData = ({ data }) => pasted.push(data);
+  api.setClipboardData = ({ data }) => pasted.push(data);
   async function choose(page, name, data, source = 'file') {
     const src = 'synthetic-design/' + ++next;
     bytes.set(src, data);
-    wx.chooseMessageFile = async () => ({ tempFiles: [{ path: src, name, size: data.length }] });
-    wx.chooseMedia = async () => ({ tempFiles: [{ tempFilePath: src, size: data.length }] });
+    api.chooseMessageFile = async () => ({ tempFiles: [{ path: src, name, size: data.length }] });
+    api.chooseMedia = async () => ({ tempFiles: [{ tempFilePath: src, size: data.length }] });
     await page.choose(completionTap({ source }));
   }
+  return { bytes, opened, pasted, shared, choose };
+}
+async function designFixture() {
+  const env = setup();
+  const ids = await seed(env);
+  ids.designer = await extraIdentity(env, 'openid-designer', '设计师');
+  const { projectId } = ids;
+  const { bytes, opened, pasted, shared, choose } = designFiles();
   async function open(who, id) {
     const project = await readyIssuesPage(env, projectId, who);
     assert.equal(project.data.canViewDesigns, true);
@@ -10198,6 +12033,12 @@ test('普通项目增项：含价现场依据图片按次核对权限且不下�
   const route = { extraId: id, historyVersion: 1, evidenceId, part: 0 };
   await assert.rejects(env.call('openid-family', 'getExtraEvidence', route), { code: 'NO_ACCESS' });
   const access = { userId: ids['家庭成员'], role: '家庭成员', allowed: true };
+  const grantIntent = async () => {
+    const row = (await env.call('openid-primary', 'getExtraWork')).grants
+      .find(g => g.id === access.userId && g.role === access.role);
+    return { requestId: row.requestId, expectedRevision: row.revision };
+  };
+  Object.assign(access, await grantIntent());
   await env.call('openid-primary', 'setExtraPriceAccess', access);
   const image = await env.call('openid-family', 'getExtraEvidence', route);
   assert.equal(image.kind, 'file');
@@ -10210,7 +12051,19 @@ test('普通项目增项：含价现场依据图片按次核对权限且不下�
   assert.equal(files.local.size, 1);
   family.onHide();
   assert.equal(files.local.size, 0);
-  await env.call('openid-primary', 'setExtraPriceAccess', { ...access, allowed: false });
+  const revoke = { ...access, allowed: false, ...await grantIntent() };
+  await env.call('openid-primary', 'setExtraPriceAccess', revoke);
+  const snapshot = clone(env.db.data);
+  await env.call('openid-primary', 'setExtraPriceAccess', revoke);
+  await assert.rejects(env.call('openid-primary', 'setExtraPriceAccess', access), { code: 'EXTRA_VERSION_CONFLICT' });
+  assert.deepEqual(env.db.data, snapshot);
+  const oldPage = { ...access, ...await grantIntent() };
+  assert.equal(oldPage.expectedRevision, 2);
+  const relation = Object.values(env.db.data.project_members).find(m => m.projectId === projectId && m.userId === access.userId);
+  relation.version += 2;
+  const rejoined = clone(env.db.data);
+  await assert.rejects(env.call('openid-primary', 'setExtraPriceAccess', oldPage), { code: 'EXTRA_VERSION_CONFLICT' });
+  assert.deepEqual(env.db.data, rejoined);
   await assert.rejects(env.call('openid-family', 'getExtraEvidence', route), { code: 'NO_ACCESS' });
   assert.equal(env.storage.tempCalls.length, 0);
 });

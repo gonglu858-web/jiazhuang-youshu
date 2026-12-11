@@ -98,7 +98,7 @@ function createIssueService(deps) {
   // 且既有施工安排必须 ready，不能借新模块绕过 A/B 停写。
   function assertIssueWritable(project) {
     check(project, 'NO_ACCESS', '项目不可用。');
-    if (project.status !== 'active' || project.scope !== 'identity-test') {
+    if (project.status !== 'active' || !(deps.projectScope ? deps.projectScope(project) : project.scope === 'identity-test')) {
       throw new AppError('NO_ACCESS', '项目不可用。');
     }
     if (project.issueWriteMode === 'maintenance' || project.issueWriteMode === 'stopped') {

@@ -64,7 +64,10 @@ Page({
   onHide() {
     this.hidden = true;
     this.generation++;
-    this.setData({ playing: '' });
+    if (this.mode) {
+      this.holdEditor();
+      this.setData({ ...blank, ...empty(), loading: true, error: '' });
+    } else this.setData({ playing: '' });
     if (this.openPath) { cloud.discardOpen(this.openPath); this.openPath = ''; }
   },
   onUnload() {
@@ -74,11 +77,14 @@ Page({
     this.held = null;
     return cloud.release([...this.data.items, ...(held?.editor.items || [])]);
   },
-  async refresh(endRequestId) {
-    const token = ++this.generation;
+  holdEditor() {
     const { actorUserId, extra, operation, form, note, items, workerId, workerName, startDate, endDate, actual, quantity, pending } = this.data;
     if (actorUserId && operation && !pending) this.held = { actorUserId, projectId: this.projectId, extraId: this.extraId,
       version: extra?.version ?? extra?.expectedVersion ?? 0, editor: { operation, form, note, items, workerId, workerName, startDate, endDate, actual, quantity } };
+  },
+  async refresh(endRequestId) {
+    const token = ++this.generation;
+    this.holdEditor();
     this.setData({ ...blank, ...empty(), loading: true, error: '' });
     const current = () => !this.hidden && !this.closed && token === this.generation;
     const get = id => this.mode ? cloud.call('getExtraWork', this.projectId, { extraId: id, workerOnly: this.workerOnly }) :
@@ -296,16 +302,24 @@ Page({
     } finally { if (!this.closed) this.setData({ busy: false }); }
   },
   async setGrant(event) {
+    if (this.closed || this.hidden) return;
+    const token = this.generation;
     const { id, role } = event.currentTarget.dataset;
     const row = this.data.grants.find(item => item.id === id && item.role === role);
     if (!row || this.data.busy || this.data.loading) return;
-    const input = { userId: id, role, allowed: !row.allowed };
+    const input = { userId: id, role, allowed: !row.allowed,
+      ...(this.mode ? { requestId: row.requestId, expectedRevision: row.revision } : {}) };
     this.setData({ busy: true });
     try {
       if (this.mode) await cloud.call('setExtraPriceAccess', this.projectId, input);
       else { const state = store.read(); local.grant(state, this.projectId, input); store.write(state); }
-      if (!this.hidden && !this.closed) await this.refresh();
-    } catch (error) { if (!this.closed) this.setData({ error: error.message }); }
+      if (!this.hidden && !this.closed && this.generation === token) await this.refresh();
+    } catch (error) {
+      if (!this.hidden && !this.closed && this.generation === token) {
+        if (error.code === 'EXTRA_VERSION_CONFLICT' || error.code === 'NO_ACCESS') await this.refresh();
+        else this.setData({ error: error.message });
+      }
+    }
     finally { if (!this.closed) this.setData({ busy: false }); }
   },
   async openEvidence(event) {

@@ -1,19 +1,69 @@
 <view class="page">
   <view wx:if="{{error}}" class="error">{{error}}</view>
   <view wx:if="{{lastRequestIdForReview}}" class="small muted id-text">本次提交编号（供管理端回读）：{{lastRequestIdForReview}}</view>
-  <block wx:if="{{project || !isEdit}}">
+  <block wx:if="{{pilotMode}}">
+    <view class="title">施工安排</view>
+    <view wx:if="{{loading}}" class="muted gap">正在核对施工安排…</view>
+    <view wx:if="{{project}}" class="muted gap">{{project.name}} · {{project.id}}</view>
+    <view wx:if="{{pilotSchedule}}" class="card section">
+      <view class="subtitle">{{pilotSchedule.stage}} · {{pilotSchedule.trade}}工种</view>
+      <view class="small muted gap">安排编号 {{pilotSchedule.id}} · 第 {{pilotSchedule.version}} 版</view>
+      <view class="gap">主要上传责任人 {{pilotWorkerLabel}}</view>
+      <view class="gap">施工日期 {{pilotSchedule.startDate}} 至 {{pilotSchedule.endDate}}</view>
+      <view class="gap">预计完成日期 {{pilotSchedule.expectedDate}}</view>
+      <view wx:if="{{pilotSchedule.restDays.length}}" class="gap">休息／停工日 <text wx:for="{{pilotSchedule.restDays}}" wx:key="*this">{{item}} </text></view>
+      <view class="label gap">本次施工内容</view><view>{{pilotSchedule.content}}</view>
+      <button wx:if="{{recordEntry}}" class="primary" bindtap="openPilotRecord">发布今日施工记录</button>
+      <button wx:if="{{recordReview}}" class="secondary" data-review="1" bindtap="openPilotRecord">核对上次提交</button>
+    </view>
+    <view wx:if="{{recordReadable}}" class="card section">
+      <view class="subtitle">施工记录</view>
+      <view wx:if="{{recordMediaError}}" class="error gap">{{recordMediaError}}</view>
+      <view wx:if="{{dailyRecordHistory && pilotReport}}" class="label gap">今日工种 · {{pilotReport.date}}（北京时间）</view>
+      <view wx:for="{{pilotReport.trades}}" wx:key="trade" class="gap">{{item.trade}} · {{item.state === 'updated' ? '今日已更新' : '今日待更新'}}</view>
+      <view wx:if="{{dailyRecordHistory}}" class="row gap">
+        <picker mode="date" value="{{recordDate}}" bindchange="changePilotRecordDate">
+          <view class="field">{{recordDate || '按日期查看'}} ▾</view>
+        </picker>
+        <button wx:if="{{recordDate}}" class="link" bindtap="clearPilotRecordDate">全部日期</button>
+      </view>
+      <view wx:if="{{recordListState === 'loading'}}" class="muted gap">正在读取施工记录…</view>
+      <view wx:elif="{{recordListState === 'error'}}" class="error gap">{{recordListError}}</view>
+      <view wx:elif="{{recordListState === 'loaded' && !pilotRecords.length}}" class="muted gap">暂无施工记录。</view>
+      <view wx:for="{{pilotRecords}}" wx:key="id" id="pilot-record-{{index}}" class="section" wx:for-item="record">
+        <view>{{record.date}} · {{record.authorLabel}} · {{record.location}}</view>
+        <view class="muted gap">{{record.scheduleSnapshot.content}} · 预计完成 {{record.scheduleSnapshot.expectedDate}}</view>
+        <view class="gap">{{record.note}}</view>
+        <button wx:for="{{record.media}}" wx:key="id" class="secondary" bindtap="openPilotRecordMedia"
+          data-record-id="{{record.id}}" data-media-id="{{item.id}}">{{item.mediaType === 'video' ? '播放视频' : '查看照片 ' + (index + 1)}}</button>
+      </view>
+      <button wx:if="{{recordPagination.hasMore && recordListState !== 'loading'}}" class="secondary" bindtap="loadMorePilotRecords">{{recordListState === 'error' ? '重试加载更多' : '加载更多'}}</button>
+      <video wx:if="{{playingRecordMedia}}" src="{{playingRecordMedia}}" controls autoplay />
+    </view>
+    <view wx:if="{{project && !pilotSchedule && !canManage}}" class="muted gap">暂无施工安排。</view>
+    <button wx:if="{{!loading && !saving}}" class="link" bindtap="initPilot">重新读取</button>
+    <view wx:if="{{pendingRequest && pendingRequest.state === 'unknown'}}" class="card gap">
+      <view>请核对上次提交结果。</view>
+      <button class="primary" loading="{{saving}}" disabled="{{saving || loading}}" bindtap="reviewPilotPending">核对原笔</button>
+      <button wx:if="{{canEndPending}}" class="secondary" disabled="{{saving || loading}}" bindtap="endPilotPending">结束本机旧笔</button>
+      <button wx:if="{{canRetryPilotPending}}" class="secondary" disabled="{{saving || loading}}" bindtap="retryPending">按原编号继续发送</button>
+    </view>
+  </block>
+  <block wx:if="{{pilotMode ? canManage && !(pendingRequest && pendingRequest.state === 'unknown') : (project || !isEdit)}}">
     <view wx:if="{{mode === 'local'}}" class="notice">本地虚构示例 · 保存仅影响本机。每天可分别安排多个工种。</view>
     <view wx:if="{{mode === 'cloud'}}" class="notice">云端保存 · 所有项目成员可见。</view>
-    <view class="title">{{isEdit ? '调整施工安排' : '新增施工安排'}}</view>
-    <view wx:if="{{project}}" class="muted gap">{{project.name}} · {{mode === 'cloud' ? '云端项目' : '本地示例'}}</view>
+    <view class="title">{{pilotMode ? '首笔拆改安排' : (isEdit ? '调整施工安排' : '新增施工安排')}}</view>
+    <view wx:if="{{project && !pilotMode}}" class="muted gap">{{project.name}} · {{mode === 'cloud' ? '云端项目' : '本地示例'}}</view>
     <view class="card section">
-      <view class="label">施工工种</view><picker range="{{trades}}" value="{{tradeIndex}}" bindchange="changeTrade"><view class="field">{{form.trade}} ▾</view></picker>
-      <view class="label">施工阶段</view><picker range="{{stages}}" value="{{stageIndex}}" bindchange="changeStage"><view class="field">{{form.stage}} ▾</view></picker>
+      <block wx:if="{{!pilotMode}}">
+        <view class="label">施工工种</view><picker range="{{trades}}" value="{{tradeIndex}}" bindchange="changeTrade"><view class="field">{{form.trade}} ▾</view></picker>
+        <view class="label">施工阶段</view><picker range="{{stages}}" value="{{stageIndex}}" bindchange="changeStage"><view class="field">{{form.stage}} ▾</view></picker>
+      </block>
       <view class="label">主要上传责任人</view><picker range="{{workers}}" range-key="name" value="{{workerIndex}}" bindchange="changeWorker"><view class="field">{{workers[workerIndex].name}} ▾</view></picker><view class="small muted gap">同工种其他已加入的师傅也可补充当日记录。</view>
       <view wx:if="{{isEdit && mode === 'cloud'}}" class="small muted gap">更换责任人将作为“改派”单独提交（需填写原因）；与其他修改请分开保存。</view>
-      <view class="label">施工开始日期</view><picker mode="date" value="{{form.start}}" data-field="start" bindchange="input"><view class="field">{{form.start}} ▾</view></picker>
-      <view class="label">施工结束日期（包含当天）</view><picker mode="date" value="{{form.end}}" data-field="end" bindchange="input"><view class="field">{{form.end}} ▾</view></picker>
-      <view class="label">预计完成日期</view><picker mode="date" value="{{form.expected}}" data-field="expected" bindchange="input"><view class="field">{{form.expected}} ▾</view></picker>
+      <view class="label">施工开始日期</view><picker mode="date" value="{{form.start}}" data-field="start" bindchange="input"><view class="field">{{form.start || '请选择日期'}} ▾</view></picker>
+      <view class="label">施工结束日期（包含当天）</view><picker mode="date" value="{{form.end}}" data-field="end" bindchange="input"><view class="field">{{form.end || '请选择日期'}} ▾</view></picker>
+      <view class="label">预计完成日期</view><picker mode="date" value="{{form.expected}}" data-field="expected" bindchange="input"><view class="field">{{form.expected || '请选择日期'}} ▾</view></picker>
       <view wx:if="{{expectedDateMismatch}}" class="row gap">
         <checkbox checked="{{expectedConfirmed}}" bindtap="toggleExpectedConfirmed" />
         <view class="small">预计完成日期与结束日期不同，我已确认。</view>
@@ -22,7 +72,7 @@
       <view wx:if="{{isEdit}}" class="label">{{mode === 'cloud' ? '调整' : '修改'}}原因（必填）</view>
       <textarea wx:if="{{isEdit}}" class="field" value="{{reason}}" maxlength="200" placeholder="请填写原因，将存入历史版本" bindinput="inputReason" />
       <view class="label">休息／停工日期（可选）</view><view class="small muted">范围内默认施工，以下日期不要求每日更新。</view>
-      <picker mode="date" value="{{restDate}}" start="{{form.start}}" end="{{form.end}}" bindchange="chooseRest"><view class="field gap">{{restDate}} ▾</view></picker><button class="secondary" bindtap="addRest">添加为休息／停工日</button>
+      <picker mode="date" value="{{restDate}}" start="{{form.start}}" end="{{form.end}}" bindchange="chooseRest"><view class="field gap">{{restDate || '请选择日期'}} ▾</view></picker><button class="secondary" disabled="{{pilotMode && (!restDate || !form.start || !form.end)}}" bindtap="addRest">添加为休息／停工日</button>
       <view class="chips gap"><button wx:for="{{form.restDays}}" wx:key="*this" class="chip" data-date="{{item}}" bindtap="removeRest">{{item}} ×</button></view>
       <view wx:if="{{form.restDays.length}}" class="small muted gap">点击日期可移除。调整起止日期后，请移除范围外的休息日。</view>
     </view>

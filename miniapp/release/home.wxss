@@ -1,0 +1,7 @@
+.page > .row { margin: 12rpx 0 32rpx; }
+.title { flex: 1; }
+.project { text-align: left; padding: 32rpx; margin: 0 0 24rpx; background: #fff; border: 1rpx solid #dce5f4; }
+.project .small { margin-top: 10rpx; color: #42618d; }
+.entry { display: block; border-top: 1rpx solid #e7edf5; padding-top: 20rpx; margin-top: 20rpx; }
+.badge { margin-right: 12rpx; }
+.notice { word-break: break-all; }

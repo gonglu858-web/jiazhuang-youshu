@@ -1,7 +1,7 @@
 const store = require('../../utils/store');
 const business = require('../../utils/business');
 const { SPACES } = require('../../utils/seed');
-const { day, time } = require('../../utils/date');
+const { day, time, validDay } = require('../../utils/date');
 const { fail, context } = require('../../utils/ui');
 const { persist } = require('../../utils/media');
 const siteMedia = require('../../utils/site-media');
@@ -28,6 +28,7 @@ Page({
     this.projectId = options.projectId;
     this.cloudMode = options.mode === 'site';
     this.inspectionMode = options.inspection === '1';
+    this.receiptScheduleId = options.review === '1' ? options.scheduleId : '';
     this.epoch = 0;
     this.abandoned = false;
     this.trusted = null;
@@ -82,6 +83,7 @@ Page({
       return;
     }
     this.entry = entry;
+    this.setData({ controlledPhotos: entry.cfg.controlledPhotos === true });
     const epoch = ++this.epoch;
     try {
       const ctx = await siteClient.getContext(this.projectId);
@@ -93,6 +95,27 @@ Page({
         throw new Error('无法确认当前微信身份，已停止。');
       }
       this.trusted = { userId: ctx.actorUserId, envId: entry.envId };
+      const pending = entry.cfg.pilotRecord && !this.inspectionMode &&
+        (this.receiptScheduleId || !ctx.siteRecordWritable.allowed || entry.cfg.dailyPhotos) &&
+        draft.pendingWorkerPublish({ ...this.trusted, projectId: this.projectId });
+      if (entry.cfg.dailyPhotos && (ctx.dailyPhotos !== true || !validDay(ctx.today))) {
+        throw new Error('按日收件配置待核实，请保留原笔。');
+      }
+      this.businessDate = entry.cfg.dailyPhotos ? ctx.today : undefined;
+      if (this.receiptScheduleId || (entry.cfg.pilotRecord && !ctx.siteRecordWritable.allowed) ||
+          (entry.cfg.dailyPhotos && pending && pending.businessDate !== ctx.today)) {
+        if (pending && (!this.receiptScheduleId || pending.scheduleId === this.receiptScheduleId)) {
+          const frozen = pending.publishPayload;
+          this.requestId = pending.requestId;
+          this.publishPayload = frozen;
+          this.publishSent = true;
+          this.setData({ project: ctx.project, account: { name: `成员 ${ctx.actorUserId.slice(-6)}` }, today: ctx.today,
+            reviewOnly: true, draftLocked: true, requestId: pending.requestId, location: frozen.location, note: frozen.note,
+            schedule: { id: frozen.scheduleId, version: frozen.scheduleVersion } });
+          return;
+        }
+        if (this.receiptScheduleId) throw new Error('当前账号没有这项施工安排的待核对原笔。');
+      }
       const plans = (ctx.schedules || []).map(item => ({
         id: item.id, version: item.version, trade: item.trade, stage: item.stage,
         content: item.content, expected: item.expectedDate,
@@ -121,7 +144,7 @@ Page({
       });
       this.restoreDraft();
       // 已恢复的未决草稿进入受控核对模式：不检查新写门槛，不开放新编辑。
-      if (this.data.draftLocked) return;
+      if (this.data.draftLocked || this.data.writableBlocked) return;
       const writableReason = (!ctx.siteRecordWritable || !ctx.siteRecordWritable.allowed)
         ? ((ctx.siteRecordWritable && ctx.siteRecordWritable.reason) || '现场记录暂不可写。') : '';
       const blockedReason = this.data.inspectionMode
@@ -153,13 +176,13 @@ Page({
     }
   },
   restoreDraft() {
-    const loaded = draft.read();
+    if (!this.trusted) return;
+    const scope = { envId: this.trusted.envId, userId: this.trusted.userId, projectId: this.projectId };
+    const loaded = draft.read(scope);
     if (loaded.state === 'corrupt') {
       this.setData({ draftBlocked: true, draftNotice: loaded.reason });
       return;
     }
-    if (!this.trusted) return;
-    const scope = { envId: this.trusted.envId, userId: this.trusted.userId, projectId: this.projectId };
     // 上一次解除已由本实例完整核对过：只清理标记，不阻塞新建；清理失败留到下一次新建时再试。
     const resolved = draft.resolveReleased(scope);
     if (resolved.state === 'released') {
@@ -181,7 +204,6 @@ Page({
     }
     if (loaded.state !== 'ok') return;
     const record = loaded.record;
-    if (!draft.matches(record, { envId: this.trusted.envId, userId: this.trusted.userId, projectId: this.projectId })) return;
     if (record.state === 'published') {
       // 成功终态不占用草稿槽：兼任账号可以以新编号开始另一类记录。
       this.setData({ draftNotice: '上一笔' + (record.mode === 'inspection' ? '巡检' : '现场记录') +
@@ -284,6 +306,9 @@ Page({
       uploadAnomalyCount: orphanPending.length,
       draftNotice: this.composeDraftNotice(media, uploads)
     });
+    if (this.businessDate && record.businessDate !== this.businessDate) {
+      this.setData({ writableBlocked: true, draftNotice: '本机保留了其他日期或待核实日期的原笔，请先核对原笔。' });
+    }
   },
   // ===== 本机结束失败草稿：只结束本机编辑并保留完整快照 =====
   // 准入与结束一律同步重读磁盘，不接受页面旧快照；零云调用，不自动开启下一笔。
@@ -527,6 +552,9 @@ Page({
   // 处理失败保留原素材、标记失败并阻断提交（不会上传未经处理的文件）。
   async captureCloud(event) {
     const type = event.currentTarget.dataset.type;
+    if (this.data.controlledPhotos && (type !== 'image' || this.data.images.length >= 3)) {
+      return fail(new Error('本次开工记录只收三张现场照片。'));
+    }
     if (type === 'image' && this.data.images.length >= siteMedia.MEDIA_RULES.MAX_IMAGES) {
       return fail(new Error(`每次最多 ${siteMedia.MEDIA_RULES.MAX_IMAGES} 张照片，请先移除再重拍。`));
     }
@@ -538,8 +566,13 @@ Page({
       for (const item of additions) {
         const originalPath = item.path;
         try {
-          const out = item.mediaType === 'image'
-            ? await siteMedia.processPhoto(item) : await siteMedia.processVideo(item);
+          let out;
+          if (this.data.controlledPhotos) {
+            out = await siteMedia.processCarpentryPhoto(item, this.data.images.length + prepared.length + 1);
+            Object.assign(out, { compressionApplied: true, watermarkApplied: true, sizeVerified: true });
+          } else {
+            out = item.mediaType === 'image' ? await siteMedia.processPhoto(item) : await siteMedia.processVideo(item);
+          }
           item.path = out.path;
           item.originalPath = originalPath;
           item.declared = { ...item.declared, bytes: out.bytes, contentType: out.contentType,
@@ -624,6 +657,17 @@ Page({
   // 每次异步返回到下一远端动作之前都核对页面世代与完整作用域，
   // 离页晚回只保存落盘事实、不发起新固化。
   async uploadAll(media, snapshot) {
+    const controlled = siteClient.checkEntry(this.projectId).cfg.controlledPhotos === true;
+    const dailyBinding = snapshot.businessDate ? { businessDate: snapshot.businessDate } : {};
+    const binding = { scheduleId: snapshot.scheduleId, scheduleVersion: snapshot.scheduleVersion,
+      trade: snapshot.trade, expectedActorUserId: snapshot.userId, requestId: snapshot.requestId, ...dailyBinding };
+    const sendPhoto = async (row, item) => {
+      if (!controlled) return siteMedia.upload(row.cloudPath, item.path, snapshot.envId);
+      const bytes = wx.getFileSystemManager().readFileSync(item.path);
+      const response = await siteClient.call('receiveSiteRecordPhoto', this.projectId, { ...binding,
+        uploadId: row.uploadId, photoBase64: wx.arrayBufferToBase64(bytes) });
+      return response.fileID;
+    };
     const existing = new Map((this.data.uploads || []).map(item => [item.mediaId, item]));
     const uploads = [];
     const stale = () => { const e = new Error('页面已失效'); e.kind = 'stale'; throw e; };
@@ -631,7 +675,7 @@ Page({
       const e = new Error(message); e.kind = 'recoverable'; return e;
     };
     const persistUploads = () => {
-      const saved = draft.finish(snapshot.requestId, { uploads: uploads.slice(), state: 'uploading' });
+      const saved = draft.finish(snapshot.requestId, { uploads: uploads.slice(), state: 'uploading' }, snapshot);
       if (!saved) {
         const e = new Error('本机上传进度无法保存，已停止后续上传与发布；请返回核对后再试。');
         e.kind = 'durable'; throw e;
@@ -649,7 +693,7 @@ Page({
   // await，另一页无法靠「同阶段重写」插进来取得发送资格。磁盘已在 sending/upload_unknown/
   // uploaded/confirmed 的调用只能观测，不得发送。
   const diskRow = () => {
-    const disk = draft.read();
+    const disk = draft.read(snapshot);
     const inScope = disk.state === 'ok' && disk.record.requestId === snapshot.requestId &&
       disk.record.envId === snapshot.envId && disk.record.userId === snapshot.userId &&
       disk.record.projectId === snapshot.projectId;
@@ -676,13 +720,13 @@ Page({
     return staged;
   };
   const confirmBody = row => ({
-      requestId: snapshot.requestId, uploadId: row.uploadId, fileID: row.fileID,
+      requestId: snapshot.requestId, uploadId: row.uploadId, fileID: row.fileID, ...dailyBinding,
       ...(snapshot.mode === 'inspection'
         ? { mode: 'inspection', stage: snapshot.stage, trade: snapshot.trade }
         : { scheduleId: snapshot.scheduleId, scheduleVersion: snapshot.scheduleVersion,
           trade: snapshot.trade })
     });
-    const resultBody = row => ({ requestId: snapshot.requestId, uploadId: row.uploadId });
+    const resultBody = row => ({ requestId: snapshot.requestId, uploadId: row.uploadId, ...dailyBinding });
     const finalize = async (row, index) => {
       if (!this.requestActive(snapshot)) stale();
       let confirmed;
@@ -743,7 +787,7 @@ Page({
           uploads.push(row);
           row = occupySend(uploads.length - 1);
           let fileID;
-          try { fileID = await siteMedia.upload(row.cloudPath, item.path, snapshot.envId); }
+          try { fileID = await sendPhoto(row, item); }
           catch (error) {
             row = { ...row, status: 'upload_unknown' };
             uploads[uploads.length - 1] = row;
@@ -759,12 +803,15 @@ Page({
         }
       } else {
         const prepared = await siteClient.prepareUpload(this.projectId, {
-          requestId: snapshot.requestId, declared: item.declared,
+          requestId: snapshot.requestId, declared: item.declared, ...dailyBinding,
+          ...(controlled ? { photoSlot: media.indexOf(item), expectedActorUserId: snapshot.userId,
+            photoDigest: siteClient.photoDigest(item.path) } : {}),
           ...(snapshot.mode === 'inspection'
             ? { mode: 'inspection', stage: snapshot.stage, trade: snapshot.trade }
             : { scheduleId: snapshot.scheduleId, scheduleVersion: snapshot.scheduleVersion,
               trade: snapshot.trade })
         });
+        if (controlled && prepared.controlledPhotos !== true) throw recoverable('当前收件窗口尚未就绪，请保留原照片。');
         if (!this.requestActive(snapshot)) stale();
         // 发送上传前先落盘原意图（明确尚未发送）；写盘失败直接停止，零上传调用。
         row = { mediaId: item.id, uploadId: prepared.uploadId,
@@ -775,7 +822,7 @@ Page({
         // 真正发送之前再占用一次：此后即使响应丢失/晚回，磁盘也不会停在可重发的 prepared。
         row = occupySend(uploads.length - 1);
         let fileID;
-        try { fileID = await siteMedia.upload(row.cloudPath, item.path, snapshot.envId); }
+        try { fileID = await sendPhoto(row, item); }
         catch (error) {
           // 已发送但结果未知：改记 upload_unknown 并落盘，保留原编号与原路径；
           // 该次落盘若失败，磁盘仍为 sending，同样不允许重发——不换路径、不重传、不静默解锁。
@@ -796,10 +843,10 @@ Page({
   // 发布已发送未决：只用持久化的原负载核对，不重新上传、不重拼当前页面值、不换号。
   // S3-a：核对请求一律以磁盘上的同一冻结负载为准，页面内可能被改写的负载不参与核对，
   // 也不得充当原请求恢复正例；核对阶段的任何服务端拒绝都不解锁、不清负载、不自动重发。
-  async retryPublish(snapshot) {
-    const stored = draft.read();
+  async retryPublish(snapshot, reviewOnly = false) {
     const scope = { envId: this.trusted ? this.trusted.envId : '',
       userId: this.trusted ? this.trusted.userId : '', projectId: this.projectId };
+    const stored = draft.read(scope);
     const frozen = stored.state === 'ok' && stored.record.requestId === this.requestId &&
       draft.matches(stored.record, scope) && stored.record.publishPayload &&
       stored.record.publishPayload.requestId === this.requestId
@@ -811,9 +858,15 @@ Page({
     this.publishPayload = frozen;
     this.setData({ saving: true, submitError: '', saveProgress: '用原编号核对上次发布结果…' });
     try {
-      const result = await siteClient.publish(this.projectId, frozen);
-      const saved = draft.finish(this.requestId, { state: 'published' });
+      if (reviewOnly) {
+        await siteClient.call('getSiteRecordReceipt', this.projectId, { ...frozen, expectedActorUserId: snapshot.userId });
+        if (!this.requestActive(snapshot)) return;
+      } else {
+        await siteClient.publish(this.projectId, frozen);
+      }
+      const saved = draft.finish(snapshot.requestId, { state: 'published' }, scope);
       if (!this.pageActive(snapshot)) return; // 迟到成功不写页面、不导航
+      if (reviewOnly && !saved) return this.rejectSubmit('已核实发布回执，本机原笔暂未结束，请再次核对。');
       this.completed = true;
       this.publishSent = false;
       this.setData({ saving: false, saveProgress: '', unknownResult: false, draftLocked: false,
@@ -844,6 +897,13 @@ Page({
   },
   async submitCloud() {
     if (this.data.saving || this.data.capturing || this.completed || this.data.draftBlocked) return;
+    if (this.data.reviewOnly) {
+      if (!this.trusted) return;
+      const snapshot = { ...this.trusted, projectId: this.projectId, requestId: this.requestId, epoch: this.epoch };
+      if (this.requestActive(snapshot)) return this.retryPublish(snapshot, true);
+      return;
+    }
+    if (this.receiptScheduleId) return;
     // 本机草稿已结束：旧页只保留结果，不得再发起 prepare/upload/confirm/publish。
     if (this.finishedLocal || this.data.draftFinished) {
       this.setData({ submitError: '本机这笔草稿已结束并保留；请返回后按有效安排重新拍摄，新建一笔。' });
@@ -880,6 +940,11 @@ Page({
       return;
     }
     const inspection = this.data.inspectionMode === true;
+    if (entry.cfg.controlledPhotos && !this.publishPayload && (this.data.media.length !== 3 ||
+        this.data.media.some(item => item.declared?.contentType !== 'image/jpeg' || item.declared.bytes > 512 * 1024))) {
+      this.setData({ submitError: '本次请现场拍摄三张 JPEG 照片，每张处理后最多 512 KiB。' });
+      return;
+    }
     if (!inspection && (!this.data.schedule || !this.data.schedule.id)) {
       this.setData({ submitError: '今天没有可用的施工安排，不能发布；请返回后按有效安排新建。' });
       return;
@@ -898,6 +963,7 @@ Page({
       }
       : {
         requestId: this.requestId, projectId: this.projectId,
+        ...(this.businessDate ? { businessDate: this.businessDate } : {}),
         scheduleId: this.publishPayload ? this.publishPayload.scheduleId : this.data.schedule.id,
         scheduleVersion: this.publishPayload ? this.publishPayload.scheduleVersion : this.data.schedule.version,
         trade: (this.data.schedule && this.data.schedule.trade) || '',
@@ -913,6 +979,7 @@ Page({
     const record = {
       schema: draft.SCHEMA, envId: this.trusted.envId, userId: this.trusted.userId,
       projectId: this.projectId, requestId: this.requestId,
+      ...(snapshot.businessDate ? { businessDate: snapshot.businessDate } : {}),
       ...(inspection
         ? { mode: 'inspection', stage: snapshot.stage, trade: snapshot.trade }
         : { scheduleId: snapshot.scheduleId, scheduleVersion: snapshot.scheduleVersion }),
@@ -939,6 +1006,7 @@ Page({
       if (!this.requestActive(snapshot)) { const e = new Error('页面已失效'); e.kind = 'stale'; throw e; }
       const payload = {
         requestId: this.requestId,
+        ...(snapshot.businessDate ? { businessDate: snapshot.businessDate } : {}),
         ...(snapshot.mode === 'inspection'
           ? { mode: 'inspection', stage: snapshot.stage, trade: snapshot.trade }
           : { scheduleId: snapshot.scheduleId, scheduleVersion: snapshot.scheduleVersion }),
@@ -947,7 +1015,7 @@ Page({
         media: uploads.map(item => ({ uploadId: item.uploadId, fileID: item.fileID, declared: item.declared }))
       };
       // 发送 publish 之前冻结原负载；写盘失败零发送。
-      if (!draft.markPublishSent(this.requestId, payload)) {
+      if (!draft.markPublishSent(snapshot.requestId, payload, snapshot)) {
         const e = new Error('本机发布负载无法保存，已停止发送；请返回核对后再试。');
         e.kind = 'durable'; throw e;
       }
@@ -956,7 +1024,7 @@ Page({
       // 发送 publish 前最后一次检查页面/身份/项目世代。
       if (!this.requestActive(snapshot)) { const e = new Error('页面已失效'); e.kind = 'stale'; throw e; }
       const result = await siteClient.publish(this.projectId, payload);
-      const saved = draft.finish(this.requestId, { state: 'published' });
+      const saved = draft.finish(snapshot.requestId, { state: 'published' }, snapshot);
       if (!this.pageActive(snapshot)) return; // 迟到成功不写页面、不导航
       this.completed = true;
       this.publishSent = false;
@@ -967,7 +1035,7 @@ Page({
     } catch (error) {
       if (error && error.kind === 'stale') return; // 离页/切项目/身份变化：只保留已落盘事实
       const kind = error && error.kind ? error.kind : 'unknown';
-      const stored = draft.read();
+      const stored = draft.read(snapshot);
       const current = stored.state === 'ok' && stored.record.requestId === this.requestId
         ? stored.record : null;
       // S3-a：失败能否清除负载，判据是「发布请求是否已带着冻结负载发出、结果是否仍可能由
@@ -988,7 +1056,7 @@ Page({
         // 已发送：本次响应无论是未知还是显式拒绝，都只描述这一次调用，不能证明同号请求
         // 未提交；保留原编号与冻结负载、维持未决，绝不清除其他页面正在恢复的依据。
         // finish 迁移守卫保证 published 终态不被降级。
-        draft.finish(this.requestId, { state: 'unknown' });
+        draft.finish(snapshot.requestId, { state: 'unknown' }, snapshot);
         if (!this.pageActive(snapshot)) return; // 迟到拒绝不写页面
         this.setData({ saving: false, saveProgress: '', unknownResult: true, draftLocked: true,
           submitError: (kind === 'unknown'
@@ -997,12 +1065,12 @@ Page({
             '原编号与原负载已保留，请用原编号核对，请勿换号或清除草稿。' });
       } else {
         // 仅确证发生在发布发送前的可修复失败：保留已确认影像与内容，允许补拍/重新编辑，不自动重试。
-        draft.finish(this.requestId, { state: 'failed', publishSent: false, publishPayload: undefined });
+        draft.finish(snapshot.requestId, { state: 'failed', publishSent: false, publishPayload: undefined }, snapshot);
         this.publishPayload = null;
         this.publishSent = false;
         if (!this.pageActive(snapshot)) return;
         // 本次失败后重新按磁盘事实判定「本机结束」入口，不靠页面猜测。
-        const storedNow = draft.read();
+        const storedNow = draft.read(snapshot);
         const finishable = storedNow.state === 'ok' && storedNow.record.requestId === this.requestId &&
           draft.isFinishable(storedNow.record) && draft.liveOthers(storedNow.record, this.liveToken) === 0;
         this.setData({ saving: false, saveProgress: '', unknownResult: false, draftLocked: false,
@@ -1011,7 +1079,7 @@ Page({
       }
     } finally {
       // 只释放本页自己的占位；失败/离页/异常都会走到这里，不清别的页面或别的请求。
-      if (this.liveToken) draft.leaveLive(this.requestId, this.liveToken);
+      draft.leaveLive(snapshot.requestId, liveToken, snapshot);
       this.liveToken = '';
     }
   },

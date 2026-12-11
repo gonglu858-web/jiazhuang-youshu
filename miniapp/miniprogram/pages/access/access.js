@@ -56,10 +56,11 @@ Page({
     this.mvpTrusted = null;
     this.mvpStopSent = {};
     this.mvpReadSent = false;
-    if (options.mode === 'pilot') {
+    if (pilot.teamTrial || options.mode === 'pilot') {
       this.pilotEpoch = 0;
       this.pilotProjectId = options.projectId;
-      this.setData({ pilotMode: true, roleOptions: ROLE_OPTIONS.slice(0, 3), tradeOptions: TRADE_OPTIONS.slice(0, 2) });
+      this.setData({ pilotMode: true, pilotScheduleEnabled: pilot.scheduleEnabled, singleDemolition: pilot.singleDemolition,
+        roleOptions: ROLE_OPTIONS.slice(0, 3), tradeOptions: TRADE_OPTIONS.slice(0, 2) });
     }
   },
   onHide() { if (this.data.pilotMode) this.pilotEpoch += 1; },
@@ -743,7 +744,7 @@ Page({
         project = result.project;
       }
       const status = result.project?.status || project.status;
-      const isManager = status !== 'completed' && project.roles.includes('管家');
+      const isManager = !this.data.singleDemolition && status !== 'completed' && project.roles.includes('管家');
       const changed = !this.data.selectedProject || this.data.selectedProject.id !== project.id;
       this.setData({ selectedProject: { ...project, status, roleText: project.roles.join('、'), tradeText: project.trades?.join('、') || '' },
         pilotCanAssignManager: result.canAssignManager === true,
@@ -785,6 +786,11 @@ Page({
       this.setData({ [field]: '', message: this.data.pilotMode ? '已核实试点项目，请核对完整编号。' : '虚构测试项目已创建，请从上方列表进入。' });
       await this.loadProjects();
     });
+  },
+  openPilotSchedule() {
+    const project = this.data.selectedProject;
+    if (this.abandoned || !this.data.pilotMode || !pilot.scheduleEnabled || !project || this.data.pilotListStatus !== 'ready') return;
+    wx.navigateTo({ url: '/pages/schedule/schedule?mode=pilot&projectId=' + encodeURIComponent(project.id) });
   },
   openPilotStage(event) {
     const name = event.currentTarget.dataset.stage;

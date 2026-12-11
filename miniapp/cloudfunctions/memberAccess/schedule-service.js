@@ -48,6 +48,8 @@ function createScheduleService(db, options = {}) {
   const now = options.now || (() => new Date());
   const nextId = options.id || id;
   const audit = options.audit;
+  const pilot = options.pilot;
+  const projectScope = options.projectScope || (project => pilot ? project?._id === pilot.projectId && project.scope === 'pilot' : project?.scope === 'identity-test');
   // 占用文档的整字段赋值能力（SDK db.command.set）。普通对象更新会被 SDK 展开成点路径：
   // 只写给出的子键、不删除未出现的键，因此取消后的日期无法靠普通对象移除。
   // 未注入时取实际数据库的 command.set；两者都没有时占用写回安全失败，不退回避键更新。
@@ -417,10 +419,10 @@ function createScheduleService(db, options = {}) {
   async function getScheduleContext(projectId, actor) {
     check(typeof projectId === 'string' && projectId.length < 100, 'BAD_INPUT', '项目编号无效。');
     const project = await get('projects', projectId);
-    check(project?.scope === 'identity-test' && ['active', 'completed'].includes(project.status), 'NO_ACCESS', '无法访问此测试项目。');
-    const member = actor.isAdmin ? null : await get('project_members', `m_${hash(`${projectId}:${actor.user._id}`).slice(0, 40)}`);
+    check(projectScope(project) && ['active', 'completed'].includes(project.status), 'NO_ACCESS', '无法访问此项目。');
+    const member = actor.isAdmin && !options.release ? null : await get('project_members', `m_${hash(`${projectId}:${actor.user._id}`).slice(0, 40)}`);
     check(actor.isAdmin || (member && member.status === 'active'), 'NO_ACCESS', '当前账号不是该项目成员。');
-    const isManager = project.status === 'active' && !actor.isAdmin && member.roles.includes('管家');
+    const isManager = project.status === 'active' && member?.status === 'active' && member.roles.includes('管家');
     const members = await paginatedFetch('project_members', { projectId, status: 'active' });
     const workers = members
       .filter(item => item.roles.includes('师傅') && Array.isArray(item.trades) && item.trades.length > 0)
@@ -610,6 +612,7 @@ function createScheduleService(db, options = {}) {
     const member = await get('project_members', `m_${hash(`${projectId}:${workerUserId}`).slice(0, 40)}`, tx);
     check(member && member.status === 'active' && member.roles.includes('师傅'),
       'WORKER_INVALID', '责任人须为当前项目有效师傅。');
+    if (pilot) check(member.projectId === projectId && member.userId === workerUserId, 'WORKER_INVALID', '责任人归属待核实。');
     check(Array.isArray(member.trades) && member.trades.includes(trade),
       'WORKER_INVALID', '责任人须具备对应工种。');
     return member;
@@ -620,10 +623,12 @@ function createScheduleService(db, options = {}) {
     const actorUser = await get('users', actor.user._id, tx);
     check(actorUser && actorUser.status === 'active', 'IDENTITY_DISABLED', '当前微信账号已停用，无法执行此操作。');
     const project = await get('projects', projectId, tx);
-    check(project && project.status === 'active' && project.scope === 'identity-test', 'NO_ACCESS', '项目不可用。');
+    check(projectScope(project) && project.status === 'active', 'NO_ACCESS', '项目不可用。');
     const member = await get('project_members', memberKey(projectId, actor.user._id), tx);
     check(member && member.status === 'active' && member.roles.includes('管家'),
       'NO_ACCESS', '仅项目管家可维护施工安排。');
+    if (pilot) check(project.pilotManagerUserId === actor.user._id && member.projectId === projectId &&
+      member.userId === actor.user._id, 'NO_ACCESS', '仅现任管家可安排施工。');
     return { project, member };
   }
 
@@ -631,9 +636,14 @@ function createScheduleService(db, options = {}) {
   // projects 字段缺失视为未就绪；这会阻止未准备项目的所有写动作（含 removeMember）
   function assertProjectWritable(project) {
     check(project, 'NO_ACCESS', '项目不可用。');
+    if (pilot) check(pilot.writeEnabled(), 'PROJECT_NOT_WRITABLE', '本批试点施工安排已停写。');
     if (project.scheduleWriteMode !== 'ready') {
       throw new AppError('PROJECT_NOT_WRITABLE', '项目当前处于维护或未就绪状态，暂不能提交写操作，请联系管理员。');
     }
+    return assertScheduleStructure(project);
+  }
+
+  function assertScheduleStructure(project) {
     if (!isPositiveInt(project.scheduleSchemaVersion)) {
       throw new AppError('PROJECT_NOT_WRITABLE', '项目尚未完成施工安排结构准备，请联系管理员。');
     }
@@ -646,15 +656,33 @@ function createScheduleService(db, options = {}) {
     return project.scheduleEpoch;
   }
 
+  // 只供绑定了维护代次的首笔拆改候选使用。项目原模式仍为 maintenance，普通检查不接受它。
+  function assertPilotMaintenanceWindow(project) {
+    check(projectScope(project) && project.status === 'active', 'NO_ACCESS', '项目不可用。');
+    check(pilot.writeEnabled(), 'PROJECT_NOT_WRITABLE', '本批试点施工安排已停写。');
+    check(project.scheduleWriteMode === 'maintenance', 'PROJECT_NOT_WRITABLE', '项目排工维护状态已变化，请重新核对。');
+    return assertScheduleStructure(project);
+  }
+
+  function assertFirstScheduleWritable(project) {
+    if (!pilot?.maintenanceEpoch) return assertScheduleProjectWritable(project);
+    const epoch = assertPilotMaintenanceWindow(project);
+    const expectedEpoch = pilot.maintenanceEpoch();
+    check(Number.isSafeInteger(expectedEpoch) && epoch === expectedEpoch, 'PROJECT_NOT_WRITABLE',
+      '项目排工维护代次与本窗口不符，请重新核对。');
+  }
+
   // 维护切换也写同一 projects 文档，与业务事务形成真实写冲突
-  async function bumpProjectEpoch(tx, projectId, expectedEpoch) {
+  async function bumpProjectEpoch(tx, projectId, expectedEpoch, firstScheduleId, checkProject) {
     const project = await get('projects', projectId, tx);
+    if (checkProject) checkProject(project);
     if (expectedEpoch !== undefined) {
       check(project.scheduleEpoch === expectedEpoch, 'STALE_SCAN', '项目并发版本已变化，请重试。');
     }
     await update('projects', projectId, {
       scheduleEpoch: (project.scheduleEpoch || 0) + 1,
-      version: (project.version || 0) + 1
+      version: (project.version || 0) + 1,
+      ...(firstScheduleId ? { pilotFirstScheduleId: firstScheduleId } : {})
     }, tx);
   }
 
@@ -688,7 +716,7 @@ function createScheduleService(db, options = {}) {
 
   // 事务外读取项目写策略与 epoch
   function assertScheduleProjectWritable(project) {
-    check(project && project.status === 'active' && project.scope === 'identity-test', 'NO_ACCESS', '项目不可用。');
+    check(projectScope(project) && project.status === 'active', 'NO_ACCESS', '项目不可用。');
     assertProjectWritable(project);
   }
   async function readProjectWriteState(projectId, checkProject = assertScheduleProjectWritable) {
@@ -927,11 +955,11 @@ function createScheduleService(db, options = {}) {
   // T6 回执优先：先在独立事务内核验可信身份、项目权限与维护策略，
   // 再优先处理已有回执。回放不依赖新写所需的目录/容量/旧业务版本。
   // 新请求才进入完整的扫描/预算/业务检查（runWithScanRounds）。
-  async function tryReceiptReplay({ projectId, requestId, payload, actor }) {
+  async function tryReceiptReplay({ projectId, requestId, payload, actor, checkReceiptProject = assertProjectWritable }) {
     return await transaction(async tx => {
       // 事务内核对当前身份与项目权限（含维护策略），确保失权与维护状态不被回放绕过
       const { project } = await verifyActorInTransaction(tx, actor, projectId);
-      assertProjectWritable(project);
+      checkReceiptProject(project);
       // 再核验幂等回执：已有则直接返回原结果
       const previousResult = await checkIdempotency(tx, requestId, payload, actor);
       return previousResult || null;
@@ -1049,28 +1077,38 @@ function createScheduleService(db, options = {}) {
     check(typeof requestId === 'string' && requestId.length > 0, 'BAD_INPUT', '提交编号缺失。');
     const payload = { projectId, action: 'createSchedule', form: sanitizeForm(form), expectedConfirmed: options.expectedConfirmed === true };
     const { restDays, days } = validateForm(form, options.expectedConfirmed);
+    if (pilot) check(form.stage === '拆改' && form.trade === '拆改', 'BAD_INPUT', '本批仅开放首笔拆改安排。');
     // 桶键按 (trade, month) 完整键计数：create 只涉及单一工种
     const bucketKeys = buildBucketKeys(projectId, { newDays: days, newTrade: form.trade });
     check(bucketKeys.length <= MAX_MONTHS_SINGLE, 'SCHEDULE_RANGE_TOO_LONG', '施工日期跨月过多，请缩短范围。');
-    return withReceiptFirst({
-      projectId, requestId, payload, actor,
-      collect: () => collectPreconditions(projectId, [form.workerUserId]),
+    const maintenance = !!pilot?.maintenanceEpoch;
+    const checkReceiptProject = maintenance ? assertPilotMaintenanceWindow : assertProjectWritable;
+    const checkProject = pilot ? assertFirstScheduleWritable : assertScheduleProjectWritable;
+    const receiptRequest = { projectId, requestId, payload, actor, checkReceiptProject };
+    const checkBeforeScan = maintenance ? project => {
+      check(!project?.pilotFirstScheduleId, 'PILOT_SCHEDULE_EXISTS', '本项目已有首笔拆改安排，请重新读取。');
+      checkProject(project);
+    } : checkProject;
+    const creation = withReceiptFirst({
+      ...receiptRequest,
+      collect: () => collectPreconditions(projectId, [form.workerUserId], checkBeforeScan),
       run: async (tx, snapshot) => {
         // U1：实际写事务内必须重新核验回执。同号并发的两个请求可能都先在快速路径
         // 查到"无回执"，因此本事务在身份/权限/维护核验之后、目录/容量/业务版本/
         // 占用检查之前再查一次：命中即返回原成功结果，不把已成功的提交报成业务失败。
         // 同号不同载荷、失权与维护状态仍由 checkIdempotency / assertProjectWritable 拒绝。
         const { project: writeProject } = await verifyActorInTransaction(tx, actor, projectId);
-        assertProjectWritable(writeProject);
+        checkReceiptProject(writeProject);
         const committed = await checkIdempotency(tx, requestId, payload, actor);
         if (committed) return committed;
-        await verifyPreconditions(tx, projectId, snapshot, [form.workerUserId]);
+        if (pilot) check(!writeProject.pilotFirstScheduleId, 'PILOT_SCHEDULE_EXISTS', '本项目已有首笔拆改安排，请重新读取。');
+        await verifyPreconditions(tx, projectId, snapshot, [form.workerUserId], checkProject);
         await validateWorker(tx, projectId, form.workerUserId, form.trade);
         // 预算预检：必须在首个数据写之前
         assertWithinBudget('createSchedule', { bucketKeyCount: bucketKeys.length });
-        await bumpProjectEpoch(tx, projectId, snapshot.epoch);
         const snap = snapshot.dirs.get(form.workerUserId);
         const scheduleId = nextId('s');
+        await bumpProjectEpoch(tx, projectId, snapshot.epoch, pilot ? scheduleId : undefined, maintenance ? checkProject : undefined);
         const nextIds = snap.state === 'first-use' ? [scheduleId] : [...snap.pre.guard[GUARD_IDS_FIELD], scheduleId];
         const timestamp = at(now);
         const schedule = {
@@ -1092,8 +1130,67 @@ function createScheduleService(db, options = {}) {
         if (audit) await audit(tx, actor.user, actor.role, 'createSchedule', projectId, form.workerUserId, null, { scheduleId, trade: form.trade });
         const result = { scheduleId, version: 1, status: 'active' };
         await saveReceipt(tx, requestId, payload, result, actor);
+        if (maintenance) assertFirstScheduleWritable(writeProject);
         return result;
       }
+    });
+    if (!maintenance) return creation;
+    return creation.catch(async error => {
+      if (error.code !== 'PILOT_SCHEDULE_EXISTS') throw error;
+      // 另一端可能在最初查无回执之后提交同一原号。重新鉴权并核对原载荷，才可读回。
+      const committed = await tryReceiptReplay(receiptRequest);
+      if (committed) return committed;
+      throw error;
+    });
+  }
+
+  async function readScheduleReceipt(event, actor) {
+    const { projectId, requestId, operation: action, scheduleId, expectedVersion, reason } = event;
+    check(typeof requestId === 'string' && requestId && ['createSchedule', 'updateSchedule',
+      'cancelSchedule', 'reassignSchedule'].includes(action), 'BAD_INPUT', '原提交编号或操作不符。');
+    const payload = { projectId, action };
+    if (action !== 'createSchedule') Object.assign(payload, { scheduleId, expectedVersion, reason });
+    if (action === 'reassignSchedule') payload.workerUserId = event.workerUserId;
+    if (action === 'createSchedule' || action === 'updateSchedule')
+      Object.assign(payload, { form: sanitizeForm(event.form), expectedConfirmed: event.expectedConfirmed === true });
+    const result = await checkIdempotency(db, requestId, payload, actor);
+    return result ? { found: true, result } : { found: false };
+  }
+
+  async function getPilotCreateReceipt(projectId, requestId, form, actor, expectedConfirmed) {
+    check(pilot && typeof requestId === 'string' && requestId.length > 0 && requestId.length <= 160,
+      'BAD_INPUT', '提交编号无效。');
+    return transaction(async tx => {
+      const { project } = await verifyActorInTransaction(tx, actor, projectId);
+      const result = await checkIdempotency(tx, requestId, { projectId, action: 'createSchedule', form: sanitizeForm(form),
+        expectedConfirmed: expectedConfirmed === true }, actor);
+      if (pilot.receiptOnly) {
+        if (!result) return { result: null, review: 'pending' };
+        check(result.scheduleId && result.scheduleId === project.pilotFirstScheduleId &&
+          result.version === 1 && result.status === 'active', 'NO_ACCESS', '首笔安排回执归属待核实。');
+        const first = await get('schedules', result.scheduleId, tx);
+        check(first?._id === result.scheduleId && first.projectId === projectId && first.createdByUserId === actor.user._id &&
+          first.stage === '拆改' && first.trade === '拆改' && first.version === result.version && first.status === result.status,
+          'NO_ACCESS', '首笔安排记录归属待核实。');
+      }
+      if (result) return { result, review: 'saved' };
+      try {
+        validateForm(form, expectedConfirmed);
+        check(form.stage === '拆改' && form.trade === '拆改', 'BAD_INPUT', '本批仅开放首笔拆改安排。');
+      } catch (error) {
+        if (!(error instanceof AppError)) throw error;
+        return { result: null, review: 'invalid-form', message: error.message };
+      }
+      if (project.pilotFirstScheduleId) {
+        // 首笔标记、安排和创建回执在同一事务落库。已核实首笔存在，且此原号无回执时，
+        // 此请求即使迟到，也不能再越过首笔写入围栏。
+        const first = await get('schedules', project.pilotFirstScheduleId, tx);
+        if (first?._id === project.pilotFirstScheduleId && first.projectId === projectId &&
+            first.stage === '拆改' && first.trade === '拆改') {
+          return { result: null, review: 'first-schedule-taken', scheduleId: first._id };
+        }
+      }
+      return { result: null, review: 'pending' };
     });
   }
 
@@ -1322,7 +1419,7 @@ function createScheduleService(db, options = {}) {
 
   return {
     getScheduleContext, listSchedules, getSchedule, listScheduleRevisions,
-    createSchedule, updateSchedule, reassignSchedule, cancelSchedule,
+    createSchedule, updateSchedule, reassignSchedule, cancelSchedule, getPilotCreateReceipt, readScheduleReceipt,
     hasActiveSchedules, assertRemovable, lockDirForRemoval,
     setMaintenanceMode, readProjectWriteState, readDirPrecondition,
     scanActiveSchedules, collectPreconditions, computeBudget, assertWithinBudget,
@@ -1331,7 +1428,7 @@ function createScheduleService(db, options = {}) {
     transaction, createTxnOpCounter, currentAttemptPeak,
     TXN_OP_BUDGET, PLATFORM_TXN_OP_LIMIT, MAX_ACTIVE_DIR_ENTRIES, MAX_DIR_BYTES,
     SCAN_SENTINEL, MAX_SCAN_ROUNDS, TASK_DIR_SCHEMA_VERSION, OCCUPANCY_SCHEMA_VERSION,
-    bucketKey, monthOf, assertProjectWritable, validateBucket, mergeBuckets,
+    bucketKey, monthOf, assertProjectWritable, assertFirstScheduleWritable, validateBucket, mergeBuckets,
     classifyDirState, anchorState, readGuardDoc, validateDirIds, dirBytes
   };
 }

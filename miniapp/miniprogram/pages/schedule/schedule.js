@@ -1,15 +1,21 @@
 const store = require('../../utils/store');
 const business = require('../../utils/business');
 const { STAGES } = require('../../utils/seed');
-const { day } = require('../../utils/date');
+const { day, validDay } = require('../../utils/date');
 const { fail, go } = require('../../utils/ui');
 const scheduleClient = require('../../utils/schedule-client');
 const session = require('../../utils/schedule-session');
 const pending = require('../../utils/pending-request');
+const pilot = require('../../utils/pilot-admission');
+const siteClient = require('../../utils/site-record-client');
+const recordDraft = require('../../utils/site-record-draft');
+const { envId } = require('../../config/cloud');
 
 const suggestedStage = { '水电': '水电隐蔽工程', '泥瓦': '砌墙', '木工': '木工施工' };
+const pilotAccessErrors = new Set(['NO_ACCESS', 'IDENTITY_DISABLED', 'PILOT_ACCOUNT_CHANGED', 'IDENTITY_UNAVAILABLE']);
 
 function uid(prefix) { return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`; }
+const recordCursor = row => ({ publishedAt: row.publishedAt, id: row.id });
 
 function formSignature(form, reason, expectedConfirmed) {
   // 用于判断业务负载是否变化；变化后应分配新 requestId
@@ -74,7 +80,201 @@ Page({
     this.requestId = uid('req');
     this.lastRequestPayload = '';
     this.setData({ business: this.business });
+    if (options.mode === 'pilot') {
+      this.setData({ pilotMode: true });
+      return;
+    }
     this.init();
+  },
+  onShow() { if (this.data.pilotMode) return this.initPilot(this.pilotRecordResume); },
+  onHide() {
+    if (!this.data.pilotMode) return;
+    this.epoch += 1;
+    const { dailyRecordHistory, pilotRecords, recordDate } = this.data;
+    if (!dailyRecordHistory) return;
+    this.pilotRecordResume = this.trusted && pilotRecords.length ? {
+      projectId: this.projectId, userId: this.trusted.userId, date: recordDate,
+      head: recordCursor(pilotRecords[0]), count: pilotRecords.length, focus: this.pilotRecordFocus
+    } : null;
+    // 仅保存恢复位置。身份重新核对前，旧记录和图像入口已撤下。
+    this.resetPilotView(false);
+  },
+  resetPilotView(loading, error = '') {
+    this.trusted = null;
+    this.pilotManager = false;
+    this.pendingCorrupt = false;
+    this.setData({ project: null, pilotSchedule: null, pilotWorkerLabel: '', canManage: false, pendingRequest: null, loading,
+      recordEntry: false, recordReview: false, recordReadable: false, recordListState: error ? 'error' : '', recordListError: '',
+      dailyRecordHistory: false, recordDate: '', recordPagination: null,
+      pilotRecords: [], pilotReport: null, playingRecordMedia: null, recordMediaError: '',
+      saving: false, error, errorKind: error ? 'blocking' : '', canEndPending: false, canRetryPilotPending: false,
+      workers: [], workerIndex: 0, restDate: '', form: { restDays: [] }, expectedConfirmed: false, expectedDateMismatch: false });
+  },
+  invalidatePilotAccess(error) {
+    if (!pilotAccessErrors.has(error.businessCode ?? error.code)) return false;
+    this.epoch += 1;
+    this.pilotDraft = null;
+    this.pilotRecordFilter = null;
+    this.pilotRecordResume = null;
+    this.resetPilotView(false, '当前账号或项目访问无法核实，请重新读取。');
+    return true;
+  },
+  async initPilot(resume) {
+    const epoch = ++this.epoch;
+    let historyFocus;
+    this.pilotRecordResume = null;
+    this.pilotRecordFocus = null;
+    if (this.trusted && this.data.canManage && !this.data.pendingRequest) {
+      const { form, restDate, expectedConfirmed } = this.data;
+      this.pilotDraft = { userId: this.trusted.userId, projectId: this.data.project.id,
+        form: { ...form, restDays: [...form.restDays] }, restDate, expectedConfirmed };
+    }
+    this.resetPilotView(true);
+    try {
+      if (!pilot.scheduleEnabled || !/^p_[a-f0-9]{32}$/.test(this.projectId)) throw new Error('试点施工安排入口未开放。');
+      const identity = await pilot.call('identify', { projectId: this.projectId });
+      if (epoch !== this.epoch) return;
+      if (this.pilotDraft && (this.pilotDraft.userId !== identity.actorUserId || this.pilotDraft.projectId !== this.projectId)) {
+        this.pilotDraft = null;
+      }
+      const body = await pilot.call('getFirstSchedule', { projectId: this.projectId, expectedActor: identity.actorUserId });
+      if (epoch !== this.epoch) return;
+      if (body.actorUserId !== identity.actorUserId || body.project?.id !== this.projectId || body.project.scope !== 'pilot' ||
+          !Array.isArray(body.project.roles) || !Array.isArray(body.workers) ||
+          (body.schedule !== null && (body.schedule?.projectId !== this.projectId || body.schedule.stage !== '拆改' || body.schedule.trade !== '拆改'))) {
+        throw new Error('施工安排回包待核实。');
+      }
+      this.trusted = { userId: identity.actorUserId, envId };
+      this.pilotManager = body.project.roles.includes('管家');
+      const canManage = this.pilotManager && body.canCreate === true && body.workers.length > 0;
+      const remembered = this.pilotDraft;
+      this.pilotDraft = null;
+      const workerIndex = canManage && remembered ? body.workers.findIndex(worker => worker.id === remembered.form.workerId) : -1;
+      const draft = workerIndex >= 0 ? { form: remembered.form, workerIndex, restDate: remembered.restDate,
+        expectedConfirmed: remembered.expectedConfirmed, expectedDateMismatch: remembered.form.expected !== remembered.form.end } : null;
+      this.setData({ mode: 'cloud', project: body.project, pilotSchedule: body.schedule,
+        pilotWorkerLabel: body.schedule ? '成员 ' + body.schedule.workerUserId.slice(-6) : '', canManage, loading: false,
+        error: typeof body.writeBlockedReason === 'string' ? body.writeBlockedReason : '',
+        workers: body.workers, workerIndex: 0, restDate: '',
+        form: { stage: '拆改', trade: '拆改', workerId: body.workers[0]?.id || '', start: '', end: '', expected: '', content: '', restDays: [] },
+        ...draft });
+      if (this.pilotManager) this.restorePending();
+      const recordProof = siteClient.checkEntry(this.projectId);
+      if (body.recordReadable === true && recordProof.allowed) {
+        const dailyRecordHistory = recordProof.cfg.pilotRecordReadOnly === true;
+        const record = !dailyRecordHistory && recordDraft.pendingWorkerPublish({ ...this.trusted, projectId: this.projectId });
+        const recordReview = !!record && record.scheduleId === body.schedule?.id;
+        const recordDate = dailyRecordHistory && this.pilotRecordFilter?.userId === identity.actorUserId &&
+          this.pilotRecordFilter.projectId === this.projectId
+          ? this.pilotRecordFilter.date : '';
+        this.pilotRecordFilter = dailyRecordHistory ? { userId: identity.actorUserId, projectId: this.projectId, date: recordDate } : null;
+        const history = dailyRecordHistory && resume?.head && resume.userId === identity.actorUserId &&
+          resume.projectId === this.projectId && resume.date === recordDate ? resume : null;
+        const actor = { expectedActorUserId: identity.actorUserId };
+        this.setData({ recordEntry: !dailyRecordHistory && body.recordEntry === true, recordReview, recordReadable: true,
+          dailyRecordHistory, recordDate });
+        if (!await this.readPilotRecords(epoch, { cursor: history?.head, includeCursor: !!history })) return;
+        while (epoch === this.epoch && history && this.data.pilotRecords.length < history.count && this.data.recordPagination?.hasMore) {
+          if (!await this.loadMorePilotRecords()) return;
+        }
+        historyFocus = history?.focus;
+        if (this.pilotManager) {
+          const report = await siteClient.call('getTodayTradeReport', this.projectId, actor);
+          if (epoch !== this.epoch) return;
+          if (dailyRecordHistory && (report.project.id !== this.projectId || report.today !== report.todayReport.date)) {
+            throw new Error('今日工种回包待核实。');
+          }
+          this.setData({ pilotReport: report.todayReport });
+        }
+      }
+    } catch (error) {
+      if (epoch !== this.epoch) return;
+      if (this.invalidatePilotAccess(error)) return;
+      this.setData({ loading: false, error: this.data.dailyRecordHistory && this.data.recordListState === 'loaded'
+        ? '今日工种读取失败，请重新读取。' : error.message, errorKind: 'blocking' });
+    } finally {
+      if (historyFocus) this.scrollToPilotRecord(historyFocus, epoch);
+    }
+  },
+  async readPilotRecords(epoch, { cursor, append = false, includeCursor = false } = {}) {
+    const { dailyRecordHistory, recordDate } = this.data;
+    const date = recordDate || undefined;
+    const expectedActorUserId = this.trusted.userId;
+    this.setData({ recordListState: 'loading', recordListError: '' });
+    try {
+      const list = await siteClient.call('listSiteRecords', this.projectId, {
+        expectedActorUserId, ...(dailyRecordHistory ? { date, cursor, includeCursor } : {})
+      });
+      if (epoch !== this.epoch) return false;
+      const pilotRecords = append ? [...this.data.pilotRecords, ...list.records] : list.records;
+      if (dailyRecordHistory) {
+        const { hasMore, nextCursor } = list.pagination;
+        const last = list.records[list.records.length - 1];
+        if (!list.records.every(row => row?.projectId === this.projectId && (!date || row.date === date) &&
+            typeof row.publishedAt === 'string' && row.publishedAt && typeof row.id === 'string' && row.id) ||
+            typeof hasMore !== 'boolean' ||
+            (hasMore ? (!last || nextCursor?.id !== last.id || nextCursor.publishedAt !== last.publishedAt) : nextCursor !== null) ||
+            new Set(pilotRecords.map(row => row.id)).size !== pilotRecords.length) throw new Error('施工记录回包待核实。');
+      }
+      this.setData({ pilotRecords, recordListState: 'loaded', ...(dailyRecordHistory ? { recordPagination: list.pagination } : {}) });
+      return true;
+    } catch (error) {
+      if (epoch !== this.epoch || this.invalidatePilotAccess(error)) return false;
+      this.setData({ recordListState: 'error', recordListError: append
+        ? '施工记录读取失败，请重试加载更多。' : '施工记录读取失败，请重新读取。' });
+      return false;
+    }
+  },
+  changePilotRecordDate(event) {
+    const date = event.detail.value;
+    if (validDay(date)) return this.setPilotRecordDate(date);
+  },
+  clearPilotRecordDate() { return this.setPilotRecordDate(''); },
+  setPilotRecordDate(date) {
+    if (!this.trusted || !this.data.dailyRecordHistory || date === this.data.recordDate) return;
+    this.pilotRecordFilter = { userId: this.trusted.userId, projectId: this.projectId, date };
+    return this.initPilot();
+  },
+  loadMorePilotRecords() {
+    const { dailyRecordHistory, recordPagination, recordListState } = this.data;
+    if (!this.trusted || !dailyRecordHistory || !recordPagination?.hasMore || recordListState === 'loading') return;
+    return this.readPilotRecords(this.epoch, { cursor: recordPagination.nextCursor, append: true });
+  },
+  scrollToPilotRecord(recordId, epoch) {
+    const scroll = () => {
+      if (epoch !== this.epoch || this.abandoned || !this.trusted) return;
+      const index = this.data.pilotRecords.findIndex(row => row.id === recordId);
+      if (index < 0) return;
+      this.pilotRecordFocus = recordId;
+      if (typeof wx.pageScrollTo === 'function') wx.pageScrollTo({ selector: '#pilot-record-' + index, duration: 0 });
+    };
+    if (typeof wx.nextTick === 'function') wx.nextTick(scroll);
+    else scroll();
+  },
+  openPilotRecord(event) {
+    if (!this.data.pilotSchedule || !this.trusted) return;
+    const review = event?.currentTarget?.dataset?.review === '1' || !this.data.recordEntry;
+    if (review ? !this.data.recordReview : !this.data.recordEntry) return;
+    wx.navigateTo({ url: '/pages/record/record?mode=site&projectId=' + encodeURIComponent(this.projectId) +
+      (review ? '&review=1&scheduleId=' + encodeURIComponent(this.data.pilotSchedule.id) : '') });
+  },
+  async openPilotRecordMedia(event) {
+    const { recordId, mediaId } = event.currentTarget.dataset;
+    if (!this.trusted || !this.data.pilotRecords?.some(record => record.id === recordId && record.media.some(media => media.id === mediaId))) return;
+    const epoch = this.epoch;
+    this.setData({ recordMediaError: '' });
+    try {
+      const media = await siteClient.call('getSiteRecordMediaAccess', this.projectId,
+        { recordId, mediaId, expectedActorUserId: this.trusted.userId });
+      if (epoch !== this.epoch || this.abandoned) return;
+      if (media.mediaType === 'image') {
+        if (this.data.dailyRecordHistory) this.pilotRecordFocus = recordId;
+        wx.previewImage({ current: media.url, urls: [media.url] });
+      } else this.setData({ playingRecordMedia: media.url });
+    } catch (error) {
+      if (epoch !== this.epoch || this.abandoned || this.invalidatePilotAccess(error)) return;
+      this.setData({ recordMediaError: error.kind === 'unknown' ? '影像读取失败，请再次点击查看。' : error.message });
+    }
   },
   // 页面离开后，任何迟到结果都不得回写或导航；记录清理仍按 requestId 自行终结。
   onUnload() { this.abandoned = true; this.epoch += 1; },
@@ -250,6 +450,8 @@ Page({
         expected: snapshot.payload.form.expectedDate
       };
       this.setData({ form, isEdit: !!snapshot.scheduleId, reason: snapshot.payload.reason || '', expectedConfirmed: !!snapshot.payload.expectedConfirmed });
+      if (this.data.pilotMode) this.setData({ expectedDateMismatch: form.expected !== form.end,
+        workerIndex: Math.max(0, this.data.workers.findIndex(worker => worker.id === form.workerId)) });
     }
     this.lastRequestPayload = formSignature(this.data.form, snapshot.payload.reason || '', !!snapshot.payload.expectedConfirmed);
     this.setData({
@@ -364,6 +566,21 @@ Page({
   },
   save() {
     if (this.data.saving || this.data.loading) return;
+    if (this.data.pilotMode) {
+      if (!this.trusted || !this.data.canManage || this.data.pendingRequest?.state === 'unknown') return;
+      const { start, end, expected, content } = this.data.form;
+      let error = '';
+      if (![start, end, expected].every(validDay)) error = '请选择施工起止和预计完成日期。';
+      else if (start > end) error = '施工结束日期不能早于开始日期。';
+      else if (expected < start) error = '预计完成日期不能早于开始日期。';
+      else if (expected !== end && !this.data.expectedConfirmed) error = '请确认预计完成日期与结束日期不同。';
+      else if (!content.trim()) error = '请填写本次施工内容。';
+      if (error) {
+        this.setData({ error, errorKind: 'recoverable' });
+        return;
+      }
+      return this.saveCloud();
+    }
     if (this.isPendingUnknown()) {
       this.setData({ error: '已有未确认提交，请先重试或核对结果后再修改。', errorKind: 'blocking' });
       return;
@@ -470,6 +687,7 @@ Page({
   // 发送只接受本机快照，不读取页面实时表单；未知结果保留原编号，明确拒绝安全终结。
   // 迟到结果只能终结自己的记录；页面已离开或世代已变化时不再回写或导航。
   async sendPending(snapshot) {
+    if (this.data.pilotMode) return this.sendPilotPending(snapshot);
     const epoch = this.epoch;
     const active = () => !this.abandoned && epoch === this.epoch;
     this.setData({ saving: true, error: '', errorKind: '', lastRequestIdForReview: '' });
@@ -513,6 +731,70 @@ Page({
           pendingRequest: { ...snapshot, state: 'failed' }
         });
       }
+    }
+  },
+  async sendPilotPending(snapshot, intent = 'retry') {
+    if (this.data.saving || this.data.loading || !this.trusted || !this.pilotManager) return;
+    const unknown = this.data.pendingRequest?.state === 'unknown';
+    const epoch = this.epoch;
+    const active = () => epoch === this.epoch && !this.abandoned;
+    const request = { projectId: snapshot.projectId, expectedActor: snapshot.userId, requestId: snapshot.requestId,
+      form: snapshot.payload.form, expectedConfirmed: snapshot.payload.expectedConfirmed };
+    const call = async action => {
+      const reply = await pilot.call(action, request);
+      if (reply.actorUserId !== request.expectedActor || reply.projectId !== request.projectId || reply.requestId !== request.requestId ||
+          (reply.result !== null && (typeof reply.result?.scheduleId !== 'string' || reply.result.version !== 1 || reply.result.status !== 'active'))) {
+        throw new Error('提交回执待核实。');
+      }
+      return reply;
+    };
+    this.setData({ saving: true, error: '', errorKind: '', canEndPending: false, canRetryPilotPending: false });
+    try {
+      let saved = null;
+      if (unknown) {
+        const reply = await call('getFirstScheduleReceipt');
+        if (!active()) return;
+        saved = reply.result;
+        if (!saved) {
+          const canEnd = reply.review === 'invalid-form' ||
+            (reply.review === 'first-schedule-taken' && typeof reply.scheduleId === 'string' && reply.scheduleId.length > 0);
+          if (canEnd && intent === 'end') {
+            const current = pending.read();
+            if (current.state !== 'ok' || !pending.matches(current.snapshot, snapshot) || !pending.sameRequest(current.snapshot, snapshot)) {
+              throw new Error('本机原笔已变化，请重新核对。');
+            }
+            pending.clear(snapshot.requestId);
+            if (pending.read().state !== 'none') throw new Error('未能清除本机旧笔，请重新核对。');
+            this.setData({ pendingRequest: null });
+            await this.initPilot();
+            return;
+          }
+          if (canEnd || intent !== 'retry' || reply.review !== 'pending' || !this.data.canManage) {
+            this.setData({ saving: false, canEndPending: canEnd,
+              canRetryPilotPending: reply.review === 'pending' && this.data.canManage,
+              error: canEnd ? (reply.review === 'invalid-form' ? reply.message : '首笔已由另一笔提交保存，可结束本机旧笔。') :
+                '原笔结果待核实，已保留原编号和内容。' });
+            return;
+          }
+        }
+      }
+      if (!saved) {
+        if (!active()) return;
+        if (!this.data.canManage) throw new Error('上次提交尚待核实，当前不能重新发送。');
+        saved = (await call('createFirstSchedule')).result;
+        if (!saved) throw new Error('提交回执待核实。');
+      }
+      pending.clear(snapshot.requestId);
+      if (active()) await this.initPilot();
+    } catch (error) {
+      const rejected = !unknown && ['BAD_INPUT', 'EXPECTED_DATE_MISMATCH', 'SCHEDULE_NO_WORKING_DAY', 'SCHEDULE_RANGE_TOO_LONG',
+        'SCHEDULE_CONFLICT', 'WORKER_INVALID', 'PILOT_SCHEDULE_EXISTS', 'PROJECT_NOT_WRITABLE', 'NO_ACCESS',
+        'PILOT_ACCOUNT_CHANGED', 'IDENTITY_DISABLED', 'TASK_DIR_NOT_READY', 'TASK_DIR_INCONSISTENT', 'GUARD_INCONSISTENT',
+        'OCCUPANCY_INCONSISTENT', 'OCCUPANCY_WRITE_UNAVAILABLE'].includes(error.businessCode);
+      if (rejected) pending.clear(snapshot.requestId);
+      if (!active()) return;
+      this.setData({ saving: false, error: error.message || '提交结果待核实。', errorKind: rejected ? 'recoverable' : 'blocking',
+        pendingRequest: rejected ? null : { ...snapshot, state: 'unknown' } });
     }
   },
   async saveCloudLegacy() {
@@ -579,7 +861,10 @@ Page({
   isNetworkUnknown(error) {
     return error && (error.kind === 'unknown' || error.code === 'TIMEOUT' || error.code === 'NETWORK' || error.code === 'ECONNRESET' || error.message && /超时|网络|timeout|network/i.test(error.message));
   },
-  retryPending() {
+  reviewPilotPending() { return this.retryPending('review'); },
+  endPilotPending() { if (this.data.canEndPending) return this.retryPending('end'); },
+  retryPending(intent) {
+    if (this.data.saving || this.data.loading) return;
     const shown = this.data.pendingRequest;
     if (!shown || shown.state !== 'unknown') return;
     if (!this.trusted) return this.retryPendingLegacy();
@@ -595,7 +880,7 @@ Page({
       this.setData({ saving: false, error: '未决提交与本机记录不一致，已停止发送。请联系管家核对结果。', errorKind: 'blocking' });
       return;
     }
-    return this.sendPending(stored.snapshot);
+    return this.data.pilotMode ? this.sendPilotPending(stored.snapshot, typeof intent === 'string' ? intent : 'retry') : this.sendPending(stored.snapshot);
   },
   retryPendingLegacy() {
     const pendingNow = this.data.pendingRequest;

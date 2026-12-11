@@ -1,9 +1,11 @@
 const crypto = require('node:crypto');
+const { insertProjectRecords } = require('./project-registration');
+const { releaseMode } = require('./site-media-access');
 const { createScheduleService, TASK_DIR_SCHEMA_VERSION: SCHEDULE_SCHEMA_VERSION } = require('./schedule-service');
 const { createSiteRecordService } = require('./site-record-service');
 const { createMediaPersist } = require('./site-media-persist');
 const { createMediaAccess, trialEnabledFor, originalReportTrialConfigValid, ownerDecisionTrial, isTilingRecovery,
-  pilotStageWindow } = require('./site-media-access');
+  pilotStageWindow, pilotRecordWindow, pilotRecordAdmission, singleDemolitionDeclared, singleDemolitionWorker } = require('./site-media-access');
 const { createIssueService } = require('./issue-service');
 const { createMaterialService } = require('./material-service');
 const { createExtraWorkService } = require('./extra-work-service');
@@ -21,6 +23,7 @@ const memberActions = new Set(['identify', 'requestBindingNumber', 'listMyProjec
   'getMembers', 'createInvitation', 'applyInvitation', 'listInvitations', 'approveInvitation', 'removeMember']);
 const TEST_BINDING = { hash: 'bindingCodeHash', expiry: 'bindingCodeExpiresAt', prefix: APPID };
 const PILOT_BINDING = { hash: 'pilotBindingCodeHash', expiry: 'pilotBindingCodeExpiresAt', prefix: APPID + ':pilot' };
+const RELEASE_BINDING = { hash: 'releaseBindingHash', expiry: 'releaseBindingExpiry', prefix: APPID + ':release' };
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const id = prefix => `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`;
 
@@ -41,6 +44,9 @@ function publicProject(project, roles) {
 }
 
 function createService(db, options = {}) {
+  const config = options.siteMediaConfig;
+  const release = Object.hasOwn(config || {}, 'release');
+  const projectScope = project => release ? releaseMode(config, project) === 'active' : project?.scope === 'identity-test';
   const now = options.now || (() => new Date());
   const nextId = options.id || id;
   const bindingNumber = options.bindingNumber || (() => String(crypto.randomInt(1000000000, 10000000000)));
@@ -91,7 +97,7 @@ function createService(db, options = {}) {
   const commandSet = db && db.command && typeof db.command.set === 'function'
     ? value => db.command.set(value) : null;
   const scheduleService = createScheduleService(db, { now, id: nextId, audit, AppError,
-    setField: commandSet });
+    setField: commandSet, projectScope, release });
   // 现场记录媒体固化：与 siteMedia 窄函数同源的 createMediaPersist。
   // 合成配置/边界由本地测试注入；真实运行时未注入（或配置关闭）时，旧确认入口一律
   // 以 MEDIA_CONFIRM_UNAVAILABLE 拒绝，不保留可绕过正式固化的写路径。
@@ -104,18 +110,26 @@ function createService(db, options = {}) {
       get, find, add, update, transaction, now, at, nextId, hash, check, AppError,
       projectAccess: mediaAccess.projectAccess,
       assertWriteAdmission: mediaAccess.assertWriteAdmission, assertTrialAsset: mediaAccess.assertTrialAsset,
+      assertSingleDemolitionAsset: mediaAccess.assertSingleDemolitionAsset,
       setField: options.siteMediaSetField,
       config: options.siteMediaConfig,
       boundaries: options.siteMediaBoundaries
     })
     : null;
-  const siteRecordService = createSiteRecordService({
-    get, find, findPage, add, update, transaction, now, at, nextId, audit, AppError, check, hash,
+  const siteRecordDeps = {
+    get, find, findPage, add, update, transaction, now, at, nextId, audit, AppError, check, hash, projectScope,
+    ...(release ? { historyQuery: { anyOf: clauses => db.command.or(clauses),
+      lessThan: value => db.command.lt(value), lessOrEqual: value => db.command.lte(value) } } : {}),
     storage: options.storage || null, projectAccess: readProjectAccess, envId: options.envId || '',
     mediaPersist: siteMediaPersist, setField: options.siteMediaSetField || null,
     mediaConfig: options.siteMediaConfig, mediaBoundaries: options.siteMediaBoundaries,
     issueCorrectionUpload: options.issueCorrectionUpload
-  });
+  };
+  const siteRecordService = createSiteRecordService(siteRecordDeps);
+  const pilotRecordConfig = pilotRecordWindow(options.siteMediaConfig) ? options.siteMediaConfig : null;
+  const pilotRecordAccess = (pid, actor, source) => pilotAccess(pid, actor, pilotRecordConfig.pilotAdmission, source);
+  const pilotRecords = pilotRecordConfig ? createSiteRecordService({ ...siteRecordDeps,
+    projectAccess: pilotRecordAccess, pilotRecordConfig, postPilotPhoto: options.postPilotPhoto }) : null;
   // R5：问题模块专用「整字段赋值」命令。真实 wx-server-sdk@3.0.1 的
   // db.command.set(value) 生成 UpdateCommand('set',[value])，由 UpdateSerializer 编码成
   // {$set:{字段:值}}；而普通 JS 对象会被 flatten 成「字段.子字段」路径（真实日志：
@@ -131,15 +145,15 @@ function createService(db, options = {}) {
   const issueService = createIssueService({
     get, find, findPage, lessThan: value => db.command.lt(value), anyOf: clauses => db.command.or(clauses),
     add, update, transaction, at, nextId, audit, AppError, check, hash,
-    projectAccess: readProjectAccess, requireAdmin, setField: issueSetField,
+    projectAccess: readProjectAccess, requireAdmin, setField: issueSetField, projectScope,
     storage: options.storage || null, envId: options.envId || '', now,
     mediaConfig: options.siteMediaConfig, explanationTrial: options.explanationTrial,
     demolitionTrialContext: options.demolitionTrialContext
   });
   const { ownerTaskRows: materialOwnerTasks, ...materials } = createMaterialService({ get, add, update, transaction, findPage, audit, at, now, check, hash,
-    setField: issueSetField, readProjectAccess, assertMediaAdmission: mediaAccess.assertWriteAdmission, storage: options.storage });
+    setField: issueSetField, readProjectAccess: currentAccess, assertMediaAdmission: mediaAccess.assertWriteAdmission, storage: options.storage });
   const extras = createExtraWorkService({ get, add, update, transaction, findPage, audit, at, now, check, hash,
-    setField: issueSetField, readProjectAccess, assertMediaAdmission: mediaAccess.assertWriteAdmission, storage: options.storage,
+    setField: issueSetField, readProjectAccess: currentAccess, assertMediaAdmission: mediaAccess.assertWriteAdmission, storage: options.storage,
     listSchedules: (projectId, filters) => scheduleService.listSchedules(projectId, filters) });
   const designs = createDesignService({ get, add, update, transaction, findPage, audit, at, hash, check,
     setField: issueSetField, readProjectAccess });
@@ -218,15 +232,31 @@ function createService(db, options = {}) {
   async function projectAccess(projectId, actor, source = db, includeCompleted = false) {
     check(typeof projectId === 'string' && projectId.length < 100, 'BAD_INPUT', '项目编号无效。');
     const project = await get('projects', projectId, source);
-    check(project?.scope === 'identity-test' && (project.status === 'active' || includeCompleted && project.status === 'completed'),
-      'NO_ACCESS', '无法访问此测试项目。');
+    check((projectScope(project) || (release && includeCompleted && releaseMode(config, project))) &&
+      (project.status === 'active' || includeCompleted && project.status === 'completed'),
+      'NO_ACCESS', '无法访问此项目。');
+    if (release) {
+      await checkPilotIdentity(actor, source);
+      if (actor.isAdmin) await requireAdmin(actor.user._id, source);
+    }
     const memberId = `m_${hash(`${projectId}:${actor.user._id}`).slice(0, 40)}`;
     const member = await get('project_members', memberId, source);
+    if (release && project.scope === 'pilot') check(member?.status === 'active',
+      'NO_ACCESS', '仅原项目在册成员可回看。');
+    if (release && member) check(member.projectId === projectId && member.userId === actor.user._id &&
+      Array.isArray(member.roles) && Array.isArray(member.trades), 'NO_ACCESS', '无法核实成员身份。');
     check(actor.isAdmin || (member && member.status === 'active'), 'NO_ACCESS', '当前微信账号不是该项目成员。');
     return { project, member };
   }
   function readProjectAccess(projectId, actor, source) {
     return projectAccess(projectId, actor, source, true);
+  }
+  async function currentAccess(projectId, actor, source = db) {
+    await checkPilotIdentity(actor, source);
+    const admin = await get('app_admins', 'primary', source);
+    const isAdmin = admin?.status === 'active' && admin.userId === actor.user._id;
+    check(isAdmin === !!actor.isAdmin, 'NO_ACCESS', '账号权限已变化，请重新读取。');
+    return readProjectAccess(projectId, actor, source);
   }
   async function managerAccess(projectId, actor, source = db) {
     const access = await projectAccess(projectId, actor, source);
@@ -257,7 +287,7 @@ function createService(db, options = {}) {
   }
   async function pilotAccess(projectId, actor, pilot, source = db) {
     check(projectId === pilot.projectId, 'NO_ACCESS', '无法访问本批试点项目。');
-    if (source !== db) await checkPilotIdentity(actor, source);
+    await checkPilotIdentity(actor, source);
     const project = await get('projects', projectId, source);
     const member = await pilotProjectMember(project, actor, pilot, source);
     return { project, member };
@@ -299,7 +329,6 @@ function createService(db, options = {}) {
     }
   }
   async function createProject(tx, actor, projectId, name, admin, pilot) {
-    const userId = actor.user._id;
     const preparation = !pilot && projectPreparation.forProjectName(name);
     if (preparation) {
       const field = preparation.creationEpochField;
@@ -308,15 +337,7 @@ function createService(db, options = {}) {
         'GROUTING_PREP_UNVERIFIED', '本批项目建项状态待核对。');
       await update('app_admins', 'primary', { [field]: epoch + 1 }, tx);
     }
-    await add('projects', { _id: projectId, name, ownerUserId: userId, primaryOwnerUserId: null,
-      scope: pilot ? 'pilot' : 'identity-test', status: 'active', version: 1, createdAt: at(),
-      ...(pilot ? { issueWriteMode: 'maintenance', stageAcceptanceWriteMode: 'maintenance', siteRecordWriteMode: 'maintenance' }
-        : { completionMaterials: { schemaVersion: 1, projectId, coverage: 'complete', batches: [] } }),
-      scheduleWriteMode: pilot ? 'maintenance' : 'ready', scheduleSchemaVersion: SCHEDULE_SCHEMA_VERSION, scheduleEpoch: 1 }, tx);
-    await add('project_members', { _id: `m_${hash(`${projectId}:${userId}`).slice(0, 40)}`,
-      projectId, userId, roles: ['负责人'], trades: [], status: 'active', joinedAt: at(), version: 1,
-      taskDirSchemaVersion: SCHEDULE_SCHEMA_VERSION, taskDirGeneration: 0 }, tx);
-    await audit(tx, actor.user, '负责人', 'createProject', projectId, userId, null, { name });
+    await insertProjectRecords(tx, actor, projectId, name, pilot, { add, at, audit, hash, schemaVersion: SCHEDULE_SCHEMA_VERSION });
   }
   async function codeUser(number, binding = TEST_BINDING) {
     check(typeof number === 'string' && /^\d{10}$/.test(number), 'BAD_INPUT', '请输入十位身份绑定编号。');
@@ -345,7 +366,7 @@ function createService(db, options = {}) {
     const actorUserId = actor.user._id;
     async function currentOwner() {
       try {
-        const access = await readProjectAccess(projectId, actor);
+        const access = await currentAccess(projectId, actor);
         return access.project.status === 'active' && issueService.confirmRole(access.member, access.project, actorUserId) ? access : null;
       } catch (error) {
         if (error.code !== 'NO_ACCESS') throw error;
@@ -367,7 +388,7 @@ function createService(db, options = {}) {
       return base;
     }
     const current = await currentOwner();
-    if (!current) return base;
+    if (!current || first.member?.version !== current.member?.version) return base;
     if (kind === 'stage' && issueService.writableState(current.project).allowed) {
       tasks = require('./stage-service').ownerReviewTasks(current.project, current.member, actorUserId);
     } else if ((kind === 'rectification' && !issueService.writableState(current.project).allowed) ||
@@ -379,14 +400,22 @@ function createService(db, options = {}) {
   }
   async function executeMembership(event, actor, pilot) {
     const userId = actor.user._id;
-    const binding = pilot ? PILOT_BINDING : TEST_BINDING;
+    const binding = release ? RELEASE_BINDING : pilot ? PILOT_BINDING : TEST_BINDING;
     const clearBinding = { [binding.hash]: null, [binding.expiry]: null, updatedAt: at() };
     const assertAdmission = pilot ? project => assertPilotAdmission(project, pilot) : undefined;
     const readMemberProject = (projectId, source) => pilot
       ? pilotAccess(projectId, actor, pilot, source) : readProjectAccess(projectId, actor, source);
     const activeProject = (projectId, source) => pilot
       ? pilotAccess(projectId, actor, pilot, source) : projectAccess(projectId, actor, source);
+    const assigning = release && event.role === '管家' &&
+      ['createInvitation', 'listInvitations', 'approveInvitation'].includes(event.action);
     const managedProject = async (projectId, source) => {
+      if (assigning) {
+        const access = await activeProject(projectId, source);
+        check(actor.isAdmin && access.project.ownerUserId === userId && access.project.managerUserId === null,
+          'NO_ACCESS', '仅负责人可首次指定管家。');
+        return access;
+      }
       if (!pilot) return managerAccess(projectId, actor, source);
       const access = await activeProject(projectId, source);
       check(access.member.roles.includes('管家'), 'NO_ACCESS', '仅项目管家可管理成员。');
@@ -397,7 +426,8 @@ function createService(db, options = {}) {
       if (pilot) {
         check(projectId === pilot.projectId, 'NO_ACCESS', '邀请码不属于本批试点项目。');
         assertAdmission(project);
-      } else check(project?.scope === 'identity-test' && project.status === 'active', 'NO_ACCESS', '测试项目不可用。');
+      } else check(projectScope(project) && project.status === 'active' &&
+        (!release || project.scheduleWriteMode === 'ready'), 'NO_ACCESS', '项目不可用。');
     };
     const memberProject = (project, member) => pilot
       ? { ...publicProject(project, member.roles), trades: member.trades }
@@ -409,7 +439,7 @@ function createService(db, options = {}) {
         check(/^\d{10}$/.test(number), 'SERVER_ERROR', '绑定编号生成失败。');
         const expiresAt = new Date(now().getTime() + 24 * 60 * 60 * 1000).toISOString();
         await transaction(async tx => {
-          if (pilot) await checkPilotIdentity(actor, tx);
+          if (pilot || release) await checkPilotIdentity(actor, tx);
           await update('users', userId, { [binding.hash]: hash(`${binding.prefix}:${number}`),
             [binding.expiry]: expiresAt, updatedAt: at() }, tx);
           await audit(tx, actor.user, actor.isAdmin ? '负责人' : '本人普通账号',
@@ -419,7 +449,7 @@ function createService(db, options = {}) {
       }
       case 'listMyProjects': {
         if (pilot) {
-          const mayCreate = actor.isAdmin && userId === pilot.ownerUserId;
+          const mayCreate = !singleDemolitionDeclared(options.siteMediaConfig) && actor.isAdmin && userId === pilot.ownerUserId;
           const project = await get('projects', pilot.projectId);
           if (!project) return { projects: [], ...(mayCreate ? { creationStatus: 'available' } : {}) };
           try {
@@ -485,21 +515,24 @@ function createService(db, options = {}) {
       case 'getMembers': {
         const { project, member } = await readMemberProject(event.projectId);
         const members = await find('project_members', { projectId: project._id, status: 'active' });
-        const mayRemove = !!(project.status === 'active' && member && member.roles.includes('管家'));
-      return { project: memberProject(project, member), ...(pilot && pilotStageWindow(options.siteMediaConfig) ? {
-        stages: ['拆改', '砌墙'].map((name, i) => {
+        const single = pilot && singleDemolitionDeclared(options.siteMediaConfig);
+        const seeStage = pilot && pilotStageWindow(options.siteMediaConfig) &&
+          (!single || await singleDemolitionWorker(project, member, userId, options.siteMediaConfig, get));
+        const mayRemove = !single && !!(project.status === 'active' && member && member.roles.includes('管家'));
+      return { project: memberProject(project, member), ...(seeStage ? {
+        stages: (single ? ['拆改'] : ['拆改', '砌墙']).map((name, i) => {
           const prefix = i === 0 ? 'demolition' : 'masonry';
           return { name, version: project[prefix + 'Version'] ?? 0, status: project[prefix + 'Status'] ?? 'working' };
         })
-      } : {}), ...(pilot ? { canAssignManager: userId === pilot.ownerUserId &&
+      } : {}), ...(pilot ? { canAssignManager: !single && userId === pilot.ownerUserId &&
           actor.isAdmin && member.roles.includes('负责人') && !project.pilotManagerUserId } : {}),
-          members: members.map(item => ({ id: item._id, ...(mayRemove ? { userId: item.userId } : {}),
+          members: members.map(item => ({ id: item._id, ...(mayRemove || (release && actor.isAdmin) ? { userId: item.userId } : {}),
             label: `成员 ${item.userId.slice(-6)}`,
             roles: item.roles, trades: item.trades, joinedAt: item.joinedAt })) };
       }
       case 'createInvitation': {
         const { project } = await managedProject(event.projectId);
-        check(ROLES.includes(event.role), 'BAD_INPUT', '请选择可邀请的项目角色。');
+        check(assigning || ROLES.includes(event.role), 'BAD_INPUT', '请选择可邀请的项目角色。');
         const trades = event.role === '师傅' ? [...new Set(Array.isArray(event.trades) ? event.trades : [])] : [];
         check(event.role !== '师傅' || (trades.length > 0 && trades.every(item => TRADES.includes(item))),
           'BAD_INPUT', '邀请师傅时须指定有效工种。');
@@ -513,12 +546,13 @@ function createService(db, options = {}) {
         await transaction(async tx => {
           await managedProject(project._id, tx);
           const currentProject = await get('projects', project._id, tx);
+          if (release) assertScheduleWritableInTx(currentProject);
           check(event.role !== '主业主' || !currentProject.primaryOwnerUserId,
             'OWNER_EXISTS', '项目已有主业主。');
-          await add('invitations', { _id: invitationId, projectId: project._id, role: event.role,
+          await add('invitations', { _id: invitationId, projectId: project._id, role: event.role, ...(release ? { channel: 'release' } : {}),
             trades, tokenHash: hash(`${binding.prefix}:${code}`), status: 'issued', issuedByUserId: userId,
             issuedAt: at(), expiresAt, version: 1 }, tx);
-          await audit(tx, actor.user, '管家', 'createInvitation', project._id, null, null,
+          await audit(tx, actor.user, assigning ? '负责人' : '管家', 'createInvitation', project._id, null, null,
             { invitationId, role: event.role, trades, status: 'issued' });
         });
         return { invitationId, invitationCode: code, expiresAt };
@@ -529,8 +563,10 @@ function createService(db, options = {}) {
         const matches = await find('invitations', { tokenHash: hash(`${binding.prefix}:${code}`) });
         check(matches.length === 1, 'CODE_INVALID', '邀请不存在。');
         const invitation = matches[0];
+        if (release) check(invitation.channel === 'release', 'CODE_INVALID', '请使用正式项目邀请。');
         const project = await get('projects', invitation.projectId);
         checkInvitationProject(project, invitation.projectId);
+        if (release) assertScheduleWritableInTx(project);
         check(invitationIsUnexpired(invitation), 'CODE_INVALID', '邀请已过期。');
         check(invitation.status === 'issued' ||
           (invitation.status === 'requested' && invitation.applicantUserId === userId),
@@ -539,11 +575,21 @@ function createService(db, options = {}) {
         await transaction(async tx => {
           const currentProject = await get('projects', invitation.projectId, tx);
           checkInvitationProject(currentProject, invitation.projectId);
+          if (release) assertScheduleWritableInTx(currentProject);
           if (pilot) await checkPilotIdentity(actor, tx);
           const current = await get('invitations', invitation._id, tx);
           check(current && current.projectId === invitation.projectId && current.tokenHash === invitation.tokenHash &&
             current.status === 'issued' && invitationIsUnexpired(current),
             'CODE_INVALID', '邀请已被使用或过期。');
+          if (release) {
+            check(current.channel === 'release', 'CODE_INVALID', '请使用正式项目邀请。');
+            const existing = await get('users', userId, tx);
+            if (existing) await checkPilotIdentity(actor, tx);
+            else {
+              await add('users', { ...actor.user, createdAt: at(), updatedAt: at() }, tx);
+              await audit(tx, actor.user, '本人普通账号', 'registerIdentity', null, userId, null, { status: 'active' });
+            }
+          }
           await update('invitations', invitation._id, { status: 'requested', applicantUserId: userId,
             requestedAt: at(), version: current.version + 1 }, tx);
           await audit(tx, actor.user, '申请人', 'applyInvitation', invitation.projectId, userId,
@@ -555,11 +601,13 @@ function createService(db, options = {}) {
         const { project } = await managedProject(event.projectId);
         const where = { projectId: project._id, status: 'requested' };
         // 试点邀请保存的是 ISO 时间。有效项排序在前，过期历史不会占满查询页。
-        const invitations = pilot ? await findPage('invitations', where, { orderBy: [{ field: 'expiresAt', direction: 'desc' }] })
+        if (release) where.channel = 'release';
+        if (assigning) where.role = '管家';
+        const invitations = pilot || release ? await findPage('invitations', where, { orderBy: [{ field: 'expiresAt', direction: 'desc' }] })
           : await find('invitations', where);
-        const time = pilot ? now().getTime() : undefined;
-        const pending = pilot ? invitations.filter(item => invitationIsUnexpired(item, time)) : invitations;
-        return { invitations: pending.map(item => ({ id: item._id, role: item.role, trades: item.trades,
+        const time = pilot || release ? now().getTime() : undefined;
+        const pending = pilot || release ? invitations.filter(item => invitationIsUnexpired(item, time)) : invitations;
+        return { invitations: pending.filter(item => !release || assigning === (item.role === '管家')).map(item => ({ id: item._id, role: item.role, trades: item.trades,
           applicantLabel: `成员 ${item.applicantUserId.slice(-6)}`, requestedAt: item.requestedAt })) };
       }
       case 'approveInvitation': {
@@ -570,7 +618,8 @@ function createService(db, options = {}) {
           // T4：维护策略与项目写冲突（真实递增 epoch），维护期间不得批准成员
           await guardAndBumpEpoch(tx, project._id, assertAdmission);
           const invitation = await get('invitations', event.invitationId, tx);
-          check(invitation && invitation.projectId === project._id && invitation.status === 'requested' &&
+          check(invitation && (!release || (invitation.channel === 'release' && assigning === (invitation.role === '管家') &&
+            (assigning || ROLES.includes(invitation.role)))) && invitation.projectId === project._id && invitation.status === 'requested' &&
             invitationIsUnexpired(invitation), 'CODE_INVALID', '邀请未待核对或已过期。');
           const currentProject = await get('projects', project._id, tx);
           check(currentProject && currentProject.status === 'active', 'NO_ACCESS', '项目不可用。');
@@ -591,12 +640,13 @@ function createService(db, options = {}) {
             // 新成员：锚点代际 0
             taskDirSchemaVersion: SCHEDULE_SCHEMA_VERSION, taskDirGeneration: 0 }, tx);
           // 重新加入（previous 存在）时保留既有 taskDirGeneration 与目录，不重置、不清空任务状态
+          if (assigning) await update('projects', project._id, { managerUserId: target._id }, tx);
           if (invitation.role === '主业主') await update('projects', project._id,
             { primaryOwnerUserId: target._id, version: currentProject.version + 1 }, tx);
           await update('invitations', invitation._id, { status: 'approved', approvedByUserId: userId,
             approvedAt: at(), version: invitation.version + 1 }, tx);
           await update('users', target._id, clearBinding, tx);
-          await audit(tx, actor.user, '管家', 'approveInvitation', project._id, target._id,
+          await audit(tx, actor.user, assigning ? '负责人' : '管家', 'approveInvitation', project._id, target._id,
             previous ? { roles: previous.roles, status: previous.status } : null,
             { roles, trades, status: 'active' });
         });
@@ -656,8 +706,13 @@ function createService(db, options = {}) {
 
   async function execute(event, wxContext) {
     check(event && typeof event.action === 'string', 'BAD_INPUT', '操作名称缺失。');
+    check(!event.action.startsWith('release:'), 'ENTRY_DISABLED', '正式项目服务尚未配置。');
     const windowConfig = options.siteMediaConfig;
     const trial = windowConfig?.demolitionTrial;
+    const recordDeclared = Object.hasOwn(windowConfig?.pilotAdmission || {}, 'siteRecord');
+    const singleStage = singleDemolitionDeclared(windowConfig);
+    if (singleStage) check(event.action.startsWith('pilot:'), 'ENTRY_DISABLED', '本窗只开放首笔拆改师傅申请与项目读取。');
+    if (recordDeclared) check(event.action.startsWith('pilot:'), 'NO_ACCESS', '本窗只开放试点开工记录与项目读取。');
     if (event.action.startsWith('pilot:')) {
       const pilot = windowConfig?.pilotAdmission;
       const action = event.action.slice('pilot:'.length);
@@ -669,13 +724,58 @@ function createService(db, options = {}) {
       const stageAction = /^(get|prepare|save|receive)(Demolition|Masonry)(Acceptance|Media|Photo)$/.exec(action);
       const stageOperation = stageAction && ({ getAcceptance: 'getDemolitionAcceptance', prepareMedia: 'prepareDemolitionMedia',
         saveAcceptance: 'saveDemolitionAcceptance', getMedia: 'getDemolitionMedia', receivePhoto: 'receiveDemolitionPhoto' })[stageAction[1] + stageAction[3]];
-      check(memberActions.has(action) || (stageOperation && pilotStageWindow(windowConfig)),
+      if (singleStage) {
+        check(pilotStageWindow(windowConfig) && windowConfig.envId === options.envId &&
+          (['identify', 'listMyProjects', 'getMembers'].includes(action) || (stageOperation && stageAction[2] === 'Demolition')),
+        'ENTRY_DISABLED', '本窗只开放首笔拆改师傅申请与项目读取。');
+        if (stageOperation && !['getDemolitionAcceptance', 'getDemolitionMedia'].includes(stageOperation)) {
+          check(event.operation === 'apply' && event.expectedVersion === 0,
+            'ENTRY_DISABLED', '本窗只开放首个版本的拆改师傅申请。');
+        }
+      }
+      const recordActions = { getSiteRecordContext: 'getContext', getTodayTradeReport: 'todayTradeReport',
+        prepareSiteMediaUpload: 'prepareUpload', receiveSiteRecordPhoto: 'receivePhoto', publishSiteRecord: 'publish', getSiteRecordReceipt: 'readPublishReceipt', listSiteRecords: 'list',
+        getSiteRecord: 'getDetail', getSiteRecordMediaAccess: 'mediaAccess' };
+      const recordAction = pilotRecords && Object.hasOwn(recordActions, action) ? recordActions[action] : null;
+      if (recordDeclared) check(recordAction || (pilotRecords && action === 'getFirstSchedule') ||
+        ['identify', 'listMyProjects', 'getMembers', 'listInvitations'].includes(action),
+        'ENTRY_DISABLED', '本窗只开放拆改开工记录与项目读取。');
+      check(memberActions.has(action) || (stageOperation && pilotStageWindow(windowConfig)) || recordAction ||
+        (pilotRecords && action === 'getFirstSchedule'),
         'ENTRY_DISABLED', '本批试点未开放此操作。');
       check(event.projectId === undefined || event.projectId === pilot.projectId, 'NO_ACCESS', '无法访问本批试点项目。');
-      const actor = await (action === 'identify' ? identity(wxContext) : registeredActor(wxContext));
+      const actor = await (action === 'identify' && !recordDeclared && !singleStage ? identity(wxContext) : registeredActor(wxContext));
       const actorUserId = actor.user._id;
+      if (recordAction) {
+        check(windowConfig.envId === options.envId && event.projectId === pilot.projectId && event.mode === undefined && event.correctionPending !== true &&
+          event.mediaVersion === undefined && event.correctionId === undefined, 'NO_ACCESS', '本窗只开放试点开工记录。');
+        check(event.expectedActorUserId === actorUserId ||
+          (event.expectedActorUserId === undefined && recordAction !== 'readPublishReceipt'),
+        'PILOT_ACCOUNT_CHANGED', '当前账号已变化，请重新核对。');
+        if (recordAction === 'prepareUpload') {
+          const gate = require('./site-media-runtime').siteMediaGate({ config: windowConfig,
+            event: { ...event, action } });
+          check(!gate, gate?.code, gate?.message);
+        }
+        return pilotRecords[recordAction](event, actor);
+      }
       if (action !== 'identify' && action !== 'listMyProjects' && stageOperation !== 'getDemolitionAcceptance') check(event.expectedActor === actorUserId,
         'PILOT_ACCOUNT_CHANGED', '当前账号已变化，请重新核对。');
+      if (pilotRecords && action === 'getFirstSchedule') {
+        const { project, member } = await pilotRecordAccess(event.projectId, actor);
+        const schedule = project.pilotFirstScheduleId ? await scheduleService.getSchedule(event.projectId, project.pilotFirstScheduleId) : null;
+        check(!schedule || schedule.stage === '拆改' && schedule.trade === '拆改', 'NO_ACCESS', '首笔安排归属待核实。');
+        let recordEntry = false;
+        if (schedule && member.roles.includes('师傅')) {
+          try {
+            const admitted = await pilotRecordAdmission({ projectId: event.projectId, scheduleId: schedule.id, scheduleVersion: schedule.version },
+              actor, undefined, { config: pilotRecordConfig, now, get, check, projectAccess: pilotRecordAccess });
+            recordEntry = !await pilotRecords.dailyPhotoPublished(admitted.scope);
+          } catch (error) { if (!(error instanceof AppError)) throw error; }
+        }
+        return { actorUserId, project: { ...publicProject(project, member.roles), trades: member.trades },
+          schedule, canCreate: false, workers: [], recordEntry, recordReadable: true };
+      }
       if (stageOperation) {
         if (['prepareDemolitionMedia', 'receiveDemolitionPhoto'].includes(stageOperation)) {
           const gate = require('./site-media-runtime').siteMediaGate({ config: windowConfig,
@@ -704,29 +804,48 @@ function createService(db, options = {}) {
       return projectPreparation.createPreparation({ db, config, profile: preparation, get, update, transaction, check, hash, audit,
         createProject, requireAdmin, projectAccess, issueService, scheduleService })(event, actor);
     }
-    if (event.action === 'exportProjectArchive' || event.action === 'verifyProjectArchive') {
-      check(options.projectArchive && trial == null && windowConfig?.rectificationProjectId == null &&
+    if (['exportProjectArchive','verifyProjectArchive','readArchivePart'].includes(event.action)) {
+      const archiveRuntime=release ? (config.release?.archive?.enabled===true && typeof options.readArchiveMedia==='function' &&
+        {readMedia:options.readArchiveMedia,writer:require('./release-archive').writer}) : options.projectArchive;
+      check(archiveRuntime && trial == null && windowConfig?.rectificationProjectId == null &&
         windowConfig?.rectificationTrial == null && windowConfig?.originalReportTrial == null &&
         !options.demolitionTrialContext && !options.explanationTrial, 'ENTRY_DISABLED', '本地档案导出未开启。');
       const authorize = async () => {
         const actor = await registeredActor(wxContext);
-        const { project } = await readProjectAccess(event.projectId, actor);
-        check(actor.isAdmin && project.ownerUserId === actor.user._id && event.expectedActor === actor.user._id &&
-          options.projectArchive.allowedProjectIds?.includes(project._id),
+        const { project,member } = await readProjectAccess(event.projectId, actor);
+        check((!release || (member?.status==='active' && member.roles.includes('负责人'))) &&
+          actor.isAdmin && project.ownerUserId === actor.user._id && event.expectedActor === actor.user._id &&
+          (release ? project.scope==='production' && project.status==='completed' && project.aftercareWriteMode==='ready' &&
+            projectScope(project) && require('./release-archive').tier(project.completedAt,now()) :
+            archiveRuntime.allowedProjectIds?.includes(project._id)),
         'NO_ACCESS', '仅本项目负责人可导出档案。');
         return { actor, project };
       };
-      if (event.action === 'verifyProjectArchive') {
+      if (event.action !== 'exportProjectArchive') {
         const { actor, project } = await authorize();
         check(/^archive_[a-zA-Z0-9_-]+$/.test(event.archiveId), 'BAD_INPUT', '档案编号无效。');
         const item = await get('project_archive_exports', event.archiveId);
         check(item?.projectId === project._id && item.actorUserId === actor.user._id &&
           item.archiveId === event.archiveId, 'NO_ACCESS', '无法核实本次档案归属。');
         const { projectId, actorUserId, archiveId, filename, bytes, sha256 } = item;
+        if (release) {
+          check(Date.parse(item.expiresAt)>now().getTime() && Array.isArray(item.parts),
+            'ARCHIVE_EXPIRED','档案下载已过期，请重新生成。');
+          if (event.action==='readArchivePart') {
+            const i=event.index;
+            check(Number.isSafeInteger(i) && i>=0 && i<item.parts.length,'BAD_INPUT','档案分段编号无效。');
+            const part=await get('project_archive_parts',archiveId+'_'+i);
+            check(part?.archiveId===archiveId && part.projectId===projectId && part.actorUserId===actorUserId &&
+              part.index===i && part.expiresAt===item.expiresAt && typeof part.base64==='string' &&
+              hash(Buffer.from(part.base64,'base64'))===item.parts[i],'ARCHIVE_FILE_UNAVAILABLE','档案分段缺失或损坏。');
+            return {archiveId,index:i,base64:part.base64};
+          }
+          return {projectId,actorUserId,archiveId,filename,bytes,sha256,parts:item.parts,expiresAt:item.expiresAt};
+        }
         return { projectId, actorUserId, archiveId, filename, bytes, sha256 };
       }
       return exportProjectArchive({ authorize, db, get, add, nextId, at, check, hash,
-        runtime: options.projectArchive });
+        runtime: archiveRuntime });
     }
     if (event.action === 'listPrimaryOwnerHomeTasks' || event.action === 'listIssueRoleHomeTasks') {
       check(trial == null && windowConfig?.rectificationProjectId == null && windowConfig?.rectificationTrial == null &&
@@ -1177,7 +1296,7 @@ function createService(db, options = {}) {
         : masonry ? ['砌墙', 'Masonry'] : ['拆改', 'Demolition'];
       const stageService = require('./stage-service').createStageService({ db, get, add, update, transaction, at,
         check, hash, audit, projectAccess: !trial && (event.action.startsWith('get') || event.action === 'saveCompletionAcceptance')
-          ? readProjectAccess : projectAccess, issueService, config: windowConfig, storage: options.storage, now,
+          ? currentAccess : projectAccess, issueService, config: windowConfig, storage: options.storage, now,
         inspectTilingPhoto: options.inspectTilingPhoto, observeFinal: siteMediaPersist?.observeFinal }, stage);
       const actor = await registeredActor(wxContext);
       if (['uploadCarpentryPhoto', 'uploadTilingPhoto'].includes(event.action)) {
@@ -1188,7 +1307,7 @@ function createService(db, options = {}) {
       const result = await stageService({ ...event, action: event.action.replace(apiName, 'Demolition') }, actor);
       return { ...result, stage };
     }
-    const actor = await (scopedRectification || trialAction || originalMediaAction
+    const actor = await (release || scopedRectification || trialAction || originalMediaAction
       ? registeredActor(wxContext) : identity(wxContext));
     const userId = actor.user._id;
     if (memberActions.has(event.action)) return executeMembership(event, actor);
@@ -1383,6 +1502,23 @@ function createService(db, options = {}) {
     return { registeredActor, projectAccess, setMode: issueService.setWriteMode,
       report: issueService.report, review: issueService.review, assign: issueService.assignRectification,
       detail: issueService.getDetail, workerTasks: issueService.listMyRectifications };
+  }
+  if (release) {
+    const tasks = require('./release-tasks').createTasks({config,currentAccess,check,now,findPage,hash});
+    const reminders = require('./release-reminders').createReminders({config,envId:options.envId,appId:APPID,
+      hash,check,now,get,add,update,transaction,registeredActor,currentAccess,tasks,send:options.sendSubscription});
+    const dispatch = require('./release-entry').createReleaseEntry({
+      config, envId: options.envId, appId: APPID, check, hash, get, registeredActor, readProjectAccess,
+      transaction, guardAndBumpEpoch, checkPilotIdentity, requireAdmin, update, audit, nextId, commandSet,
+      insertProject: (tx, actor, id, name) => insertProjectRecords(tx, actor, id, name, false,
+        { add, at, audit, hash, schemaVersion: SCHEDULE_SCHEMA_VERSION, production: true }),
+      execute, executeMembership, siteRecordService, scheduleService, findPage, now, tasks, reminders, archiveReady:typeof options.readArchiveMedia==='function'
+    });
+    return { runReminders: reminders.tick, async execute(input, wx) {
+      const result = await dispatch(input,wx);
+      try { await reminders.after(input,result); } catch { /* 消息故障不能改变已提交的业务结果。 */ }
+      return result;
+    } };
   }
   return { execute };
 }

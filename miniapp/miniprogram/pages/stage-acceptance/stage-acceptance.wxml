@@ -116,6 +116,7 @@
       </block>
       <block wx:if="{{canApply || (canInspect && (!water || nodeForm))}}">
         <view wx:if="{{trialWindow}}" class="small muted gap">本次现场核对请拍摄三张照片。</view>
+        <view wx:elif="{{singleDemolition}}" class="small muted gap">请现场拍摄三张照片，{{photoGuide}}。</view>
         <view wx:elif="{{pilotMode}}" class="small muted gap">本批请现场拍摄 3～9 张照片，{{photoGuide}}。</view>
         <view wx:else class="small muted gap">请现场拍摄 3～9 张照片，{{photoGuide}}。可补充不超过 60 秒的视频。</view>
         <view class="actions">
@@ -156,7 +157,8 @@
       <button wx:if="{{canApply}}" class="primary" disabled="{{busy}}" data-action="apply" bindtap="submit">申请{{stageName}}验收</button>
       <block wx:if="{{canInspect}}">
         <button wx:if="{{nodeForm}}" class="primary" disabled="{{busy}}" data-action="{{correctVersion ? 'waterCorrect' : 'waterNode'}}" bindtap="submit">{{correctVersion ? '保存节点更正' : '保存防水节点'}}</button>
-        <button wx:else class="primary" disabled="{{busy || completionBlocked || (water && !water.ready)}}" data-action="submit" bindtap="submit">提交主业主验收</button>
+        <button wx:else class="primary" disabled="{{busy || submitBlocked || completionBlocked || (water && !water.ready)}}" data-action="submit" bindtap="submit">提交主业主验收</button>
+        <view wx:if="{{submitBlocked}}" class="notice warning">{{submitBlocked}}</view>
         <button wx:if="{{!trialWindow && !finalStage}}" class="secondary" disabled="{{busy}}" data-action="sendBack" bindtap="submit">退回师傅继续施工</button>
       </block>
       <button wx:if="{{canArrange}}" class="primary" disabled="{{busy}}" data-action="arrange" bindtap="submit">保存返工安排并交师傅</button>

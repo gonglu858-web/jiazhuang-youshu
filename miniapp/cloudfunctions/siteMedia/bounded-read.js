@@ -249,7 +249,17 @@ function createCloudBoundaries({ cloud, https, config, detectProbe, cryptoImpl, 
         factsAvailable: true, source: { fileID, cloudPath } };
     },
     async detect(args) { return detectProbe({ ...args, config, cryptoImpl: cryptoApi, logger }); },
-    async writeFinal({ cloudPath, bytes }) {
+    async writeFinal({ cloudPath, bytes, contentType, expiresAt }) {
+      if (config.release) {
+        const start = Date.now();
+        const end = Math.min(start + 60000, Date.parse(expiresAt));
+        if (!(end > start) || !config.release.region || config.platform?.forbidOverwriteVerified !== true)
+          throw Object.assign(new Error('正式存储防覆盖或有效期未核实。'), { code: 'FINAL_WRITE_FAILED' });
+        const status = await require('./cos-photo-form').postPhoto({ bucket: config.bucket, key: cloudPath,
+          bytes, start, end, contentType, region: config.release.region });
+        if (status !== 204) throw Object.assign(new Error('正式影像未确认写入。'), { code: 'FINAL_WRITE_FAILED' });
+        return { fileID: coordOf({ config, cloudPath }) };
+      }
       const res = await cloud.uploadFile({ cloudPath, fileContent: bytes });
       if (!res || typeof res.fileID !== 'string' || !res.fileID) {
         throw Object.assign(new Error('正式候选写未返回文件 ID'), { code: 'FINAL_WRITE_FAILED' });

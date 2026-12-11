@@ -5,7 +5,8 @@ const { validDeclaredMedia, buildCloudPath } = require('./site-media-service');
 const { coordOf } = require('./site-media-persist');
 const { demolitionPlan, demolitionOperations, ordinaryStages, isEvidenceResume, trialStage, evidenceWindowOpen,
   waterproofWindowMatches, ownerDecisionTrial, isTilingRecovery, tilingRecoveryDigests,
-  threePersonTrial, threePersonWindowMatches, threePersonActor, threePersonClosure, pilotStageWindow, pilotStageWritable } = require('./site-media-access');
+  threePersonTrial, threePersonWindowMatches, threePersonActor, threePersonClosure, pilotStageWindow, pilotStageWritable,
+  singleDemolitionWorker, singleDemolitionSlot, singleDemolitionUploadId, singleDemolitionAsset } = require('./site-media-access');
 
 const demolitionChecks = ['实际拆除范围与施工图或现场交底一致，没有漏拆、错拆。', '承重墙、梁、柱、外墙及公共区域设施没有被违规破坏。',
   '给排水、电线、燃气及排烟管道没有损坏。', '门洞、墙体开口及拆除后的尺寸符合后续砌墙和安装要求。', '建筑垃圾已清理。'];
@@ -100,14 +101,15 @@ checksByStage.set(completion.name, completion.checks);
 const next = { apply: 'applied', sendBack: 'working', submit: 'review', accept: 'passed', reject: 'returned', arrange: 'working' };
 const hasText = (s, limit) => typeof s === 'string' && s.trim().length > 0 && s.length <= limit;
 
-function waterproofAssetMatches(asset, row, item) {
+function stageAssetMatches(asset, row, item) {
   return asset && asset._id === item?.id && asset.mediaType === item.type && asset.capturedAt === item.capturedAt &&
-    asset.projectId === row.projectId && asset.recordId === row._id && asset.stage === waterproof.name &&
+    asset.projectId === row.projectId && asset.recordId === row._id && asset.stage === row.stage &&
     asset.mode === 'stageAcceptance' && asset.stageVersion === row.version - 1 && asset.operation === row.operation &&
     asset.requestId === row.requestId && asset.ownerUserId === row.userId && asset.source === 'camera' &&
     asset.status === 'confirmed' && asset.finalization?.state === 'confirmed' &&
     asset.frozen?.detection?.verdict === 'pass' && hasText(asset.finalFileID, 300);
 }
+const waterproofAssetMatches = (asset, row, item) => row?.stage === waterproof.name && stageAssetMatches(asset, row, item);
 
 function waterproofDecisionPlan(trial, operation, version) {
   const window = trial.evidenceWindow;
@@ -203,6 +205,7 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
   const finalStage = stage === completion.name;
   const checks = checksByStage.get(stage);
   const trial = config?.demolitionTrial;
+  const single = pilot ? config.pilotAdmission.singleDemolition : null;
   const tilingRecovery = stage === '泥瓦铺贴' && isTilingRecovery(trial);
   const threePerson = threePersonTrial(trial);
   const threePersonWindow = stage === threePerson?.stage;
@@ -215,6 +218,13 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
     const state = ordinaryStageState(project, member, actor.user._id, stage);
     check(state, 'STAGE_STATE_UNKNOWN', '无法核实阶段验收进度。');
     const { version, status, owner, manager, worker, actions } = state;
+    if (single) {
+      check(await singleDemolitionWorker(project, member, actor.user._id, config, get, tx),
+        'NO_ACCESS', '仅原排工的在册拆改师傅可办理。');
+      check(version === 0 && status === 'working' || version === 1 && status === 'applied',
+        'STAGE_STATE_CONFLICT', '原拆改阶段已离开本批范围。');
+      for (const op of Object.keys(actions)) actions[op] = op === 'apply' && version === 0 && actions[op];
+    }
     const trialDigests = threePersonWindow || pilot ? new Set() : null;
     let trialPlan = null, rejectPlan = null;
     if (config?.demolitionTrial != null) {
@@ -239,7 +249,7 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
           if (actions[op] && op === 'reject') rejectPlan = plan;
           else if (actions[op]) trialPlan = plan;
         }
-        return { project, status, version, actions, trialPlan, rejectPlan };
+        return { project, membershipVersion: member.version, status, version, actions, trialPlan, rejectPlan };
       }
       const operations = demolitionOperations(t, status === 'returned' ? 'reject' : 'accept');
       if (ownerDecisionTrial(t)) check(version >= 2 && ((owner && actor.user._id === t.ownerUserId) ||
@@ -288,7 +298,17 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
         }
       }
     }
-    return { project, status, version, owner, actions, trialPlan, rejectPlan, trialDigests };
+    return { project, membershipVersion: member.version, status, version, owner, actions, trialPlan, rejectPlan, trialDigests };
+  }
+  async function recipientProblem(project, submitter, tx) {
+    const id = project.primaryOwnerUserId;
+    if (!hasText(id, 160)) return '请先邀请实际主业主并核准入组，再送审。';
+    if (id === submitter) return '送审人与主业主须使用不同微信账号，请由另一位在册管家送审。';
+    const member = await get('project_members', 'm_' + hash(project._id + ':' + id).slice(0, 40), tx);
+    const account = await get('users', id, tx);
+    return account?.status === 'active' && member?.status === 'active' && member.userId === id &&
+      member.projectId === project._id && Array.isArray(member.roles) && member.roles.includes('主业主')
+      ? '' : '主业主账号或在册资格待核实，请先核对项目成员。';
   }
   function writable(v) {
     if (pilot) {
@@ -432,6 +452,15 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
   }
   const pilotPhotoPath = asset => asset.tempCloudPath ?? asset.cloudPath;
   const permitGeneration = asset => asset.pilotPermitGeneration ?? 0;
+  function originalSlot(asset, projectId, actor, requestId) {
+    return singleDemolitionAsset(asset, single) && asset.projectId === projectId &&
+      asset.ownerOpenid === actor.user.openid && asset.requestId === requestId && !asset.recordId;
+  }
+  async function checkFirstSlot(projectId, actor, requestId, tx) {
+    const first = await get('media_assets', singleDemolitionUploadId(projectId, 0), tx);
+    check(originalSlot(first, projectId, actor, requestId),
+      'STAGE_STATE_CONFLICT', '本批仅收取原申请号的三张照片。');
+  }
   async function pilotPhoto(event, actor, tx) {
     const { projectId, expectedVersion, operation, requestId, uploadId } = event;
     const v = await access(projectId, actor, tx);
@@ -443,6 +472,10 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
       a.ownerOpenid === actor.user.openid && a.stage === stage && a.stageVersion === expectedVersion &&
       a.operation === operation && a.requestId === requestId && a.mediaType === 'image' && a.source === 'camera' && !a.recordId,
     'MEDIA_INTENT_BINDING_MISMATCH', '照片与本人本阶段申请不符。');
+    if (single) {
+      check(originalSlot(a, projectId, actor, requestId), 'NO_ACCESS', '照片不属于本批三个名额。');
+      await checkFirstSlot(projectId, actor, requestId, tx);
+    }
     return a;
   }
   async function recoverPilotPhoto(event, actor) {
@@ -503,6 +536,7 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
     });
     const reply = { projectId, uploadId, outcome: 'received' };
     if (asset.pilotPhotoReceived === true) return reply;
+    if (single) await pilotPhoto(event, actor);
     const start = now().getTime();
     const post = postPilotPhoto || require('./cos-photo-form').postPhoto;
     let status;
@@ -511,7 +545,7 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
     const received = status === 204;
     const refused = status === 403 || status === 410;
     await transaction(async tx => {
-      const live = await get('media_assets', uploadId, tx);
+      const live = single ? await pilotPhoto(event, actor, tx) : await get('media_assets', uploadId, tx);
       if (live?.pilotDelivery === 'sending' && permitGeneration(live) === permitGeneration(asset)) {
         await update('media_assets', uploadId, received ? { pilotPhotoReceived: true, pilotDelivery: 'received' } :
           { pilotDelivery: refused ? 'notReceived' : 'uncertain' }, tx);
@@ -586,12 +620,16 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
           const submission = await stageHistoryAt(projectId, stage, initial.version);
           waterEvidenceReady = !!(await verifyWaterproofEvidence(initial.project, submission));
         }
+        const submitBlocked = initial.actions.submit ? await recipientProblem(initial.project, userId) : '';
         const v = await access(projectId, actor);
         check(v.project.issueEpoch === initial.project.issueEpoch && v.version === initial.version,
           'STAGE_STATE_CONFLICT', '读取期间项目问题或验收进度已变化，请重新读取。');
         history.sort((a, b) => a.version - b.version);
         check(history.length === v.version && history.every((h, i) => h.version === i + 1),
           'STAGE_STATE_UNKNOWN', '验收历史不完整。');
+        if (single && v.version === 1) check(history[0].action === 'apply' && history[0].role === '师傅' &&
+          history[0].ownRequestId && history[0].media.length === 3,
+        'STAGE_STATE_UNKNOWN', '本批原申请回执不完整。');
         let allowed = true;
         try { writable(v); } catch { allowed = false; }
         if (!waterEvidenceReady) {
@@ -606,7 +644,7 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
             hasText(rejection.ownRequestId, 160);
         }
         return { projectId, actorUserId: userId, name: v.project.name, status: v.status, version: v.version,
-          history, actions: v.actions, writable: allowed, blockers: issues, checks,
+          history, actions: v.actions, submitBlocked, writable: allowed && (!single || v.version === 0), blockers: issues, checks,
           ...(threePersonWindow ? { [trialBatchField]: trial.batchId } : {}),
           ...(canRecoverWaterproofRework ? { canRecoverWaterproofRework } : {}),
           ...(finalStage ? { projectStatus: v.project.status,
@@ -641,7 +679,8 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
       const asset = await get('media_assets', event.mediaId);
       const row = asset?.projectId === projectId && asset.mode === 'stageAcceptance' && asset.stage === stage && asset.recordId
         ? await get('stage_acceptance_history', asset.recordId) : null;
-      check(row?.projectId === projectId && row.stage === stage && row.media.some(m => m.id === asset._id) &&
+      check(asset?._id === event.mediaId && row?.projectId === projectId && row.stage === stage &&
+        hasText(row.requestId, 160) && hasText(row.userId, 160) && Array.isArray(row.media) && row.media.some(m => m.id === asset._id) &&
         asset.status === 'confirmed' && asset.finalFileID, 'NO_ACCESS', '该影像未绑定本阶段。');
       if (stage === waterproof.name) {
         const version = event.historyVersion;
@@ -656,26 +695,29 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
         }
       }
       const scopedPhotoHistory = ['tilingResume', 'carpentryResume'].includes(config?.demolitionTrial?.route);
-      const requiresBoundVersion = pilot || finalStage || scopedPhotoHistory || ['木工施工', '油漆施工', '美缝', '安装与收口', '保洁'].includes(stage);
-      if (requiresBoundVersion) check(event.historyVersion === row.version, 'NO_ACCESS', '照片与所选验收版本不符。');
+      if (stage !== waterproof.name) check(Number.isSafeInteger(event.historyVersion) && event.historyVersion > 0 &&
+        event.historyVersion <= current.version && event.historyVersion === row.version &&
+        stageAssetMatches(asset, row, row.media.find(item => item.id === event.mediaId)),
+        'NO_ACCESS', '照片与所选验收版本不符。');
       if (pilot) check(asset.pilotStage === true && row.operation === asset.operation && row.userId === asset.ownerUserId &&
         row.requestId === asset.requestId && row.version === asset.stageVersion + 1,
       'NO_ACCESS', '无法核实试点影像的版本绑定。');
+      if (single) check(singleDemolitionAsset(asset, single) && row.userId === userId,
+        'NO_ACCESS', '照片不属于本人首笔拆改申请。');
       if (finalStage) check(row.operation === 'submit' && asset.operation === 'submit' &&
         asset.stageVersion === row.version - 1 && asset.ownerUserId === row.userId && asset.requestId === row.requestId,
       'NO_ACCESS', '无法核实竣工影像的提交记录。');
       const temp = await storage.createTempURL({ fileID: asset.finalFileID, maxAgeSeconds: 600 });
       check(hasText(temp?.url, 8192), 'STORAGE_UNAVAILABLE', '未取得验收影像链接。');
-      if (pilot || threePersonWindow || stage === waterproof.name || finalStage) {
-        const latest = await access(projectId, actor);
-        if (config?.demolitionTrial) writable(latest);
-      }
+      const latest = await access(projectId, actor);
+      check(latest.membershipVersion === current.membershipVersion && latest.version === current.version,
+        'NO_ACCESS', '项目成员或验收进度已变化，请重新读取。');
+      if (config?.demolitionTrial && (threePersonWindow || stage === waterproof.name || finalStage)) writable(latest);
       if (scopedPhotoHistory) {
-        const latest = await access(projectId, actor);
         check(evidenceWindowOpen(latest.project, config.demolitionTrial, now().getTime(), true),
           'NO_ACCESS', '验收查看窗口已结束。');
       }
-      return { projectId, mediaId: asset._id, url: temp.url, ...(stage === waterproof.name || requiresBoundVersion ? { historyVersion: event.historyVersion } : {}) };
+      return { projectId, mediaId: asset._id, url: temp.url, historyVersion: event.historyVersion };
     }
     check(typeof requestId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(requestId) && Number.isSafeInteger(expectedVersion) && expectedVersion >= 0 &&
       (Object.hasOwn(next, operation) || (stage === waterproof.name && ['waterNode','waterCorrect'].includes(operation))), 'BAD_INPUT', '验收操作、版本或编号无效。');
@@ -683,6 +725,14 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
     // 竣工同时读取该事务里的项目材料快照，再更新同一项目文档。
     let scannedEpoch, openIssues, phases, waterproofProof, waterSubmissionId, waterEvidence;
     const gateRequired = operation === 'accept' || (finalStage && operation === 'submit');
+    if (operation === 'submit' && event.action === 'saveDemolitionAcceptance') {
+      const initial = await access(projectId, actor);
+      // 已写原笔由事务核对，接收人后来变化不能阻断原回执。
+      if (initial.actions.submit && initial.version === expectedVersion && !await get('stage_acceptance_history', eventId)) {
+        const problem = await recipientProblem(initial.project, userId);
+        check(!problem, 'STAGE_RECIPIENT_UNAVAILABLE', problem);
+      }
+    }
     if (gateRequired && event.action === 'saveDemolitionAcceptance') {
       const initial = await access(projectId, actor);
       if (!await get('stage_acceptance_history', eventId)) {
@@ -752,6 +802,9 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
       const prior = await get('stage_acceptance_history', eventId, tx);
       if (prior) {
         check(!isPrepare && prior.stage === stage && prior.digest === digest, 'REQUEST_ID_REUSED_DIFFERENT_PAYLOAD', '该编号已用于另一份内容。');
+        if (single) check(prior.projectId === projectId && prior.userId === userId && prior.operation === 'apply' &&
+          prior.version === 1 && prior.status === 'applied' && v.version === 1,
+        'STAGE_STATE_CONFLICT', '本批原申请回执不完整。');
         return { projectId, requestId, version: prior.version, status: prior.status };
       }
       check(!originalDecision || event.resumeOriginalDecision === true, 'NO_ACCESS', '承接编号仅用于继续本机原笔防水决定。');
@@ -767,6 +820,10 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
       writable(v);
       if (tilingRecovery) check(tilingRecoveryDigests(trial), 'PHOTO_DIGEST_MISMATCH', '原图历史摘要未核实，请保留原笔。');
       check(v.version === expectedVersion && v.actions[operation], 'STAGE_STATE_CONFLICT', '验收进度或账号资格已变化。');
+      if (operation === 'submit') {
+        const problem = await recipientProblem(v.project, userId, tx);
+        check(!problem, 'STAGE_RECIPIENT_UNAVAILABLE', problem);
+      }
       let node;
       if (nodeAction) {
         try { node = waterproof.record(waterproof.fromActive(v.project.waterproofNodes), operation, event, now().getTime()); }
@@ -786,7 +843,12 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
           'BAD_INPUT', '木工取证照片缺少摘要或超过本批大小上限。');
         const declared = { mediaType: d.mediaType, bytes: d.bytes, contentType: d.contentType,
           capturedAt: d.capturedAt, durationSeconds: d.durationSeconds || 0, source: 'camera' };
-        const uploadId = 'sm_' + hash(JSON.stringify([eventId, event.clientKey])).slice(0, 40);
+        if (single) {
+          check(singleDemolitionSlot(event.photoSlot), 'BAD_INPUT', '本批只收取三个照片名额。');
+          if (event.photoSlot > 0) await checkFirstSlot(projectId, actor, requestId, tx);
+        }
+        const uploadId = single ? singleDemolitionUploadId(projectId, event.photoSlot)
+          : 'sm_' + hash(JSON.stringify([eventId, event.clientKey])).slice(0, 40);
         const cloudPath = buildCloudPath(projectId, eventId, uploadId, d.mediaType);
         const existing = await get('media_assets', uploadId, tx);
         if (tilingRecovery) {
@@ -830,6 +892,8 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
             existing.cloudPath === cloudPath && !existing.recordId, 'STAGE_STATE_CONFLICT', '找不到相符的原照片申请。');
         }
         if (existing) {
+          if (single) check(originalSlot(existing, projectId, actor, requestId) && existing.clientKey === event.clientKey,
+            'STAGE_STATE_CONFLICT', '照片名额已由原申请占用，请继续原笔。');
           check((!(limited || pilot) || existing.photoSha256 === event.photoSha256) && existing.mode === 'stageAcceptance' && existing.stage === stage && existing.stageVersion === v.version && existing.operation === operation &&
             (!nodeAction || existing.nodeBinding === nodeBinding) && existing.declarationHash === hash(JSON.stringify(declared)), 'MEDIA_DECLARATION_MISMATCH', '原素材或验收进度已变化。');
           if (event.resumePhoto === true && existing.status === 'pending' && !existing.finalization &&
@@ -842,6 +906,8 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
             stage, stageVersion: v.version, operation, requestId, ...(nodeAction ? { nodeBinding } : {}), mode: 'stageAcceptance', mediaType: d.mediaType, declared,
             ...(limited || pilot ? { photoSha256: event.photoSha256 } : {}),
             ...(pilot ? { pilotStage: true, pilotDelivery: 'notReceived' } : {}),
+            ...(single ? { stagePhotoSlot: event.photoSlot, clientKey: event.clientKey,
+              scheduleId: single.scheduleId, scheduleVersion: single.scheduleVersion } : {}),
             declarationHash: hash(JSON.stringify(declared)), capturedAt: declared.capturedAt, source: 'camera',
             status: 'pending', cloudPath, recordId: null, fileID: null, finalization: null, createdAt: at(),
             expiresAt: new Date(threePersonWindow ? trial.evidenceWindow.endsAtMs : Math.min(now().getTime() + 30 * 60000,
@@ -860,15 +926,33 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
         checks.every((_, i) => checked.includes(String(i)))), 'BAD_INPUT', '请完成全部' + stage + '检查项。');
       check(Array.isArray(mediaIds) && (evidence ? mediaIds.length >= 3 : !mediaIds.length) &&
         new Set(mediaIds).size === mediaIds.length, 'BAD_INPUT', '请分别提交本次现场拍摄的影像。');
+      if (single) {
+        check(mediaIds.length === 3 && mediaIds.every((id, index) => id === singleDemolitionUploadId(projectId, index)),
+          'BAD_INPUT', '请按顺序提交原申请的三个照片名额。');
+        const priorHistory = (await tx.collection('stage_acceptance_history').where({ projectId, stage }).limit(1).get()).data;
+        check(priorHistory?.length === 0, 'STAGE_STATE_CONFLICT', '本批仅支持首次拆改验收申请。');
+      }
       const media = [];
+      const releasePhotos = new Map();
       for (const id of mediaIds) {
         check(hasText(id, 160), 'BAD_INPUT', '验收影像编号无效。');
         const a = await get('media_assets', id, tx);
+        if (single) check(originalSlot(a, projectId, actor, requestId),
+          'MEDIA_NOT_CONFIRMED', '照片不属于本批原申请。');
         check(a && a.projectId === projectId && a.ownerUserId === userId && a.ownerOpenid === actor.user.openid &&
           a.mode === 'stageAcceptance' && a.stage === stage && a.stageVersion === v.version && a.operation === operation &&
           a.requestId === requestId && (!nodeAction || a.nodeBinding === nodeBinding) && a.source === 'camera' && !a.recordId && a.status === 'confirmed' &&
           a.finalization?.state === 'confirmed' && a.frozen?.detection?.verdict === 'pass' &&
           hasText(a.finalFileID, 300), 'MEDIA_NOT_CONFIRMED', '影像尚未确认或不属于本次验收。');
+        if (config?.release?.enabled && a.mediaType === 'image') {
+          const digest = a.frozen.sha256;
+          check(typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest) && ![...releasePhotos.values()].includes(digest),
+            'BAD_INPUT', '请分别拍摄不同的现场照片。');
+          const bound = (await tx.collection('media_assets').where({ projectId, stage,
+            boundStagePhotoSha256: digest }).limit(1).get()).data;
+          check(bound?.length === 0, 'BAD_INPUT', '本阶段已有相同的验收照片，请重新现场拍摄。');
+          releasePhotos.set(id, digest);
+        }
         if (threePersonWindow || pilot) {
           check(typeof a.frozen.sha256 === 'string' && /^[a-f0-9]{64}$/.test(a.frozen.sha256) && !v.trialDigests.has(a.frozen.sha256),
             'BAD_INPUT', '本批验收须分别拍摄不同的现场照片。');
@@ -934,6 +1018,7 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
       if (threePersonWindow || pilot) writable(v);
       if (evidence) {
         for (const { id } of media) await update('media_assets', id, { recordId: eventId, boundAt: at(),
+          ...(releasePhotos.has(id) ? { boundStagePhotoSha256: releasePhotos.get(id) } : {}),
           ...(pilot ? { pilotStageBound: true } : {}),
           ...(tilingRecovery || config?.demolitionTrial?.route === 'carpentryResume' ? { photoParts: [] } : {}) }, tx);
       }
@@ -947,6 +1032,7 @@ function createStageService({ db, get, add, update, transaction, at, check, hash
       const completeProject = finalStage && operation === 'accept';
       await update('projects', projectId, { [prefix + 'Version']: version, [prefix + 'Status']: status,
         ...(completeProject ? { status: 'completed', completedAt: at(), version: (v.project.version || 0) + 1,
+          ...(v.project.scope==='production' && config?.release ? {aftercareWriteMode:'ready'} : {}),
           scheduleWriteMode: 'maintenance', issueWriteMode: 'maintenance', siteRecordWriteMode: 'maintenance' } : {}),
         ...(water && operation === 'apply' ? { waterproofNodes: [] } : {}),
         ...(node ? { waterproofNodes: waterproof.advance(v.project.waterproofNodes, { nodeIndex:node.nodeIndex,

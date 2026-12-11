@@ -1,0 +1,37 @@
+<view class="page">
+  <view class="title">{{form.id ? '调整施工安排' : '施工安排'}}</view>
+  <view wx:if="{{busy}}" class="notice">正在核实…</view>
+  <view wx:if="{{error}}" class="notice warning">{{error}}</view>
+  <view wx:if="{{pending}}" class="card">
+    <view>上次排工待核对</view><view class="small">{{pending.requestId}}</view>
+    <view>{{pending.form.content || pending.reason}}</view>
+    <button disabled="{{busy}}" bindtap="review">核对原编号</button>
+    <button wx:if="{{missing && !locked}}" disabled="{{busy}}" bindtap="retry">按原内容和编号重试</button>
+  </view>
+  <view wx:elif="{{form && !locked}}" class="card">
+    <picker range="{{stages}}" data-key="stage" bindchange="field"><view class="field">阶段　{{form.stage || '请选择'}} ▾</view></picker>
+    <picker range="{{trades}}" data-key="trade" bindchange="field"><view class="field">工种　{{form.trade || '请选择'}} ▾</view></picker>
+    <picker range="{{candidates}}" range-key="label" data-key="workerUserId" bindchange="field"><view class="field">责任师傅　{{person || '请选择'}} ▾</view></picker>
+    <view class="muted small" wx:if="{{!workers.length}}">请先邀请并核准师傅和工种。</view>
+    <textarea class="field" value="{{form.content}}" bindinput="field" data-key="content" maxlength="500" placeholder="本次施工内容"/>
+    <picker mode="date" data-key="startDate" value="{{form.startDate}}" bindchange="field"><view class="field">开始　{{form.startDate || '请选择'}} ▾</view></picker>
+    <picker mode="date" data-key="endDate" value="{{form.endDate}}" bindchange="field"><view class="field">结束　{{form.endDate || '请选择'}} ▾</view></picker>
+    <picker mode="date" data-key="expectedDate" value="{{form.expectedDate}}" bindchange="field"><view class="field">预计完成　{{form.expectedDate || '请选择'}} ▾</view></picker>
+    <checkbox-group wx:if="{{form.expectedDate && form.expectedDate !== form.endDate}}" data-key="confirmed" bindchange="field">
+      <label><checkbox value="yes" checked="{{confirmed}}"/>确认预计完成日期与结束日期不同</label>
+    </checkbox-group>
+    <picker mode="date" data-key="restDays" start="{{form.startDate}}" end="{{form.endDate}}" bindchange="field"><view class="field">添加休息或停工日 ▾</view></picker>
+    <button wx:for="{{form.restDays}}" wx:key="*this" bindtap="field" data-key="remove" data-day="{{item}}">{{item}}　移除</button>
+    <input wx:if="{{form.id}}" class="field" data-key="reason" bindinput="field" value="{{reason}}" placeholder="调整、改派或取消原因"/>
+    <button class="primary" disabled="{{busy}}" bindtap="save">保存安排</button>
+    <button wx:if="{{form.id}}" disabled="{{busy}}" data-cancel="1" bindtap="save">取消这份安排</button>
+  </view>
+  <view class="card" wx:if="{{revisions.length}}">
+    <view class="subtitle">变更历史</view>
+    <view class="entry" wx:for="{{revisions}}" wx:key="afterVersion">第 {{item.afterVersion}} 版 · {{item.changeLabel}}　{{item.reason}}
+      <view class="muted small">{{item.snapshot.content}} · {{item.snapshot.startDate}} 至 {{item.snapshot.endDate}}</view>
+    </view>
+    <button wx:if="{{cursor}}" bindtap="history" disabled="{{busy}}">加载更多</button>
+  </view>
+  <button wx:if="{{!busy && !form && !pending}}" bindtap="reload">重新读取</button>
+</view>

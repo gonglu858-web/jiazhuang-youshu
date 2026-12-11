@@ -11,7 +11,8 @@
 // 由 scripts/assemble-site-media.cjs 复制并校验摘要；包内 require 不跨目录。
 
 const policy = require('./policy');
-const { createMediaAccess, originalReportTrialConfigValid, originalReportTrialUploadId, isTilingRecovery } = require('./access');
+const { createMediaAccess, originalReportTrialConfigValid, originalReportTrialUploadId, isTilingRecovery,
+  singleDemolitionDeclared } = require('./access');
 const { createMediaPersist } = require('./site-media-persist');
 const { demolitionPlan, sameIssueConfigValid, originalPhaseConfig, threePersonTrial, threePersonWindowMatches, threePersonActor } = require('./access');
 const { createCloudBoundaries } = require('./bounded-read');
@@ -60,6 +61,7 @@ function createHandler({ config, db, boundaries, getWXContext, now, setField, ne
     assertWriteAdmission: access.assertWriteAdmission,
     assertTrialAsset: access.assertTrialAsset,
     assertOriginalReportTrialAsset: access.assertOriginalReportTrialAsset,
+    assertSingleDemolitionAsset: access.assertSingleDemolitionAsset,
     setField, config, boundaries
   });
 
@@ -151,7 +153,9 @@ function defaultRuntime(config) {
   const detectProbe = args => require('./probe').detectProbe(
     probeDeps ? { ...args, ...probeDeps } : args);
   const boundaries = createCloudBoundaries({ cloud, https, config, detectProbe });
-  if (isTilingRecovery(config.demolitionTrial)) boundaries.postWindowPhoto = require('./cos-photo-form').postPhoto;
+  if (isTilingRecovery(config.demolitionTrial) || singleDemolitionDeclared(config)) {
+    boundaries.postWindowPhoto = require('./cos-photo-form').postPhoto;
+  }
   return {
     db, boundaries,
     getWXContext: () => cloud.getWXContext(),

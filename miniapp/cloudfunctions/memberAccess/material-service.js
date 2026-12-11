@@ -42,10 +42,12 @@ function createMaterialService({ get, add, update, transaction, findPage, audit,
     });
   }
   async function list(event, actor) {
-    const { project, member } = await readProjectAccess(event.projectId, actor);
-    const roles = rolesOf(project, member, actor);
+    const initial = await readProjectAccess(event.projectId, actor);
     const batch = await batchAt(event);
     const rows = await batchRows(event.projectId);
+    const { project, member } = await readProjectAccess(event.projectId, actor);
+    check(initial.member?.version === member?.version, 'NO_ACCESS', '项目成员资格已变化，请重新读取。');
+    const roles = rolesOf(project, member, actor);
     const canWrite = writable(project);
     const visible = new Set(rows.map(row => row._id));
     const saved = project.completionMaterials;
@@ -69,9 +71,10 @@ function createMaterialService({ get, add, update, transaction, findPage, audit,
         actions: model.actions(batch, roles, canWrite) } : null };
   }
   async function receipt(event, actor) {
-    await readProjectAccess(event.projectId, actor);
+    const initial = await readProjectAccess(event.projectId, actor);
     check(event.expectedActor === actor.user._id && token(event.requestId), 'NO_ACCESS', '提交编号或账号不符。');
     const row = await get('material_receipts', receiptKey(event, actor));
+    await sameReader(event, actor, initial);
     return { projectId: event.projectId, requestId: event.requestId, found: Boolean(row),
       ...(row ? { batchId: row.batchId, version: row.version } : {}) };
   }
@@ -175,8 +178,12 @@ function createMaterialService({ get, add, update, transaction, findPage, audit,
       return { projectId: event.projectId, requestId: event.requestId, batchId: target, version: next.version, reused: false };
     });
   }
+  async function sameReader(event, actor, initial) {
+    const latest = await readProjectAccess(event.projectId, actor);
+    check(latest.member?.version === initial.member?.version, 'NO_ACCESS', '项目成员资格已变化，请重新读取。');
+  }
   async function openMedia(event, actor) {
-    await readProjectAccess(event.projectId, actor);
+    const initial = await readProjectAccess(event.projectId, actor);
     const batch = await batchAt(event);
     const round = batch?.history?.find(row => row.version === event.historyVersion);
     const item = round?.media?.find(row => row.id === event.mediaId);
@@ -185,7 +192,7 @@ function createMaterialService({ get, add, update, transaction, findPage, audit,
       a.mediaType === item.type && a.capturedAt === item.capturedAt, 'NO_ACCESS', '影像不属于所选批次版本。');
     check(storage && typeof storage.createTempURL === 'function', 'STORAGE_UNAVAILABLE', '无法读取私有影像。');
     const temp = await storage.createTempURL({ fileID: a.finalFileID, maxAgeSeconds: 600 });
-    await readProjectAccess(event.projectId, actor);
+    await sameReader(event, actor, initial);
     check(typeof temp?.url === 'string' && temp.url, 'STORAGE_UNAVAILABLE', '无法读取私有影像。');
     return { projectId: event.projectId, batchId: batch._id, historyVersion: event.historyVersion, mediaId: item.id, url: temp.url };
   }

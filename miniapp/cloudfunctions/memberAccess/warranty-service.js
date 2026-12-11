@@ -13,6 +13,9 @@ function createWarrantyService({ get, add, update, transaction, findPage, audit,
     check(user?.status === 'active', 'NO_ACCESS', '当前账号不可访问售后。');
     const { project, member } = await readProjectAccess(event.projectId, { user, isAdmin }, source);
     check(project.status === 'completed', 'WARRANTY_PROJECT_ACTIVE', '项目完工后才能建立和查看售后记录。');
+    if (mediaConfig?.release && ['saveWarranty','removeWarrantyDraftMedia','prepareWarrantyMedia'].includes(event.action))
+      check(project.aftercareWriteMode==='ready' && member?.status==='active' &&
+        require('./site-media-access').releaseMode(mediaConfig,project)==='active','NO_ACCESS','当前项目售后仅可查看。');
     const roles = (member?.status === 'active' && Array.isArray(member.roles) ? member.roles : [])
       .filter(role => role !== '主业主' || project.primaryOwnerUserId === user._id);
     const name = member?.status === 'active' ? model.actorName(member.displayName) : '';
@@ -42,6 +45,7 @@ function createWarrantyService({ get, add, update, transaction, findPage, audit,
     }
     const { project, roles } = await access(event, actor);
     return { projectId: event.projectId, actorUserId: actor.user._id, projectName: project.name, rows,
+      acceptsMedia: typeof issueWarrantyUpload === 'function',
       actions: setField ? model.available(row, roles) : [],
       warranty: row ? { ...model.summaries(row), form: row.form, history: row.history } : null };
   }

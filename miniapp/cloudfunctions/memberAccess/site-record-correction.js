@@ -87,7 +87,7 @@ function createCorrections(deps) {
     const { scope } = await admission(event, actor);
     check(typeof event.contentDigest === 'string' && /^[a-f0-9]{64}$/.test(event.contentDigest),
       'MEDIA_DECLARATION_MISMATCH', '补拍原文件摘要尚未核实，已保留原编号。');
-    check(typeof issueCorrectionUpload === 'function' && typeof mediaBoundaries?.readTemp === 'function',
+    check((mediaConfig.release || typeof issueCorrectionUpload === 'function') && typeof mediaBoundaries?.readTemp === 'function',
       'SITE_CORRECTION_RECEIVER_UNAVAILABLE', '影像收件通道尚未启用，已保留原编号和文件。');
     const uploadId = 'muc_' + keyOf(event, actor);
     const pathFor = generation => buildCloudPath(event.projectId,
@@ -142,7 +142,9 @@ function createCorrections(deps) {
       } else {
         check(previous?.cloudPath === asset.cloudPath && previous.expiresAt === asset.expiresAt,
           'SITE_CORRECTION_UPLOAD_UNCERTAIN', '原许可已变化，请重新核对。');
-        if (fact?.sha256 === asset.contentDigest && receivedInTime(fact.correctionReceipt, asset, mediaConfig, instant)) {
+        if (fact?.sha256 === asset.contentDigest && (mediaConfig.release
+          ? Date.parse(asset.expiresAt) > instant.getTime()
+          : receivedInTime(fact.correctionReceipt, asset, mediaConfig, instant))) {
           return { asset, state: 'received' };
         }
         const missing = fact?.missingObject;
@@ -172,6 +174,8 @@ function createCorrections(deps) {
     if (state === 'received') return reply;
     const issuedAtMs = now().getTime(), expiresAtMs = Date.parse(asset.expiresAt);
     check(issuedAtMs < expiresAtMs, 'MEDIA_INTENT_EXPIRED', '许可已到期，请用原编号继续。');
+    // 正式端仅授权临时坐标。收件以窄函数在期限内实际取回并核对完整字节为准。
+    if (mediaConfig.release) return { ...reply, receiver: { kind: 'releaseTemp' } };
     const receiver = await issueCorrectionUpload({ uploadId, bucket: mediaConfig.bucket, cloudPath: asset.cloudPath,
       ownerOpenid: actor.user.openid, bytes: declared.bytes, contentDigest: event.contentDigest, issuedAtMs, expiresAtMs });
     check(typeof receiver?.url === 'string' && /^https:\/\//.test(receiver.url) && idIsValid(receiver.ticket),

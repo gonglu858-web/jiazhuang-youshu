@@ -13,7 +13,8 @@ const {
   assertFileIDSource
 } = require('./site-media-service');
 const { createCorrections } = require('./site-record-correction');
-const { CORRECTION_MODE, sameCorrectionScope, hasRole } = require('./site-media-access');
+const { createSiteRecordRead, beijingDayOf, byIdAsc, safeLabel, buildTodayReport, publicMedia, publicRecord } = require('./site-record-read');
+const { CORRECTION_MODE, sameCorrectionScope, hasRole, assertPilotRecordWritable, pilotRecordAdmission } = require('./site-media-access');
 
 const SITE_RECORD_SCHEMA_VERSION = 1;
 // 管家现场巡检：与师傅日常记录共用拍摄、固化、发布与恢复链路，但使用管家身份与巡检类别。
@@ -27,26 +28,26 @@ const INSPECTION_TRADES = Object.freeze(['拆改', '泥瓦', '水电', '防水',
 function createSiteRecordService(deps) {
   const {
     get, find, findPage, add, update, transaction, now, at, nextId, audit,
-    AppError, check, hash, storage, projectAccess, envId, mediaPersist, setField
+    AppError, check, hash, storage, projectAccess, envId, mediaPersist, setField, pilotRecordConfig
   } = deps;
 
   const receiptKey = requestId => `srr_${hash(requestId).slice(0, 40)}`;
+  const controlledPhotos = pilotRecordConfig?.pilotAdmission.siteRecord.controlledPhotos === true;
+  const photoWindow = pilotRecordConfig?.pilotAdmission.siteRecord;
+  const dailyPhotos = () => controlledPhotos && photoWindow.dailyPhotos === true;
+  const maxPhotoBytes = 512 * 1024;
   // 北京时间业务日：必须由同一个服务端时刻导出。发布时先取一次 now()，
   // 再用 beijingDayOf 得到日期，避免「发布时间取到零点前、业务日取到零点后」。
-  const beijingDayOf = instant => new Date(instant.getTime() + 8 * 60 * 60 * 1000)
-    .toISOString().slice(0, 10);
   const beijingDay = () => beijingDayOf(now());
-  const safeLabel = value => {
-    if (typeof value !== 'string' || !value) return '历史成员';
-    // 完整内部编号只在展示层收敛为尾号；底层存储与身份判断不改动。
-    return /^u_[0-9a-f]{20,}$/i.test(value) || /^o_[A-Za-z0-9_-]{16,}$/.test(value)
-      ? `成员 ${value.slice(-6)}` : value;
-  };
+  const { fetchAll, todayTradeReport, list, getDetail, mediaAccess } = createSiteRecordRead({
+    ...deps, hasRole, resolveMedia: (...args) => corrections.resolveMedia(...args)
+  });
 
   // 本模块自身的就绪条件：必须显式 siteRecordWriteMode=ready、siteRecordSchemaVersion=已认可版本，
   // 且施工安排处于 ready。缺失、未知值一律拒绝（不能仅凭旧 scheduleWriteMode 放行上传）。
   function assertSiteRecordWritable(project) {
-    check(project && project.status === 'active' && project.scope === 'identity-test',
+    if (pilotRecordConfig) return assertPilotRecordWritable(project, pilotRecordConfig, now(), check);
+    check(project && project.status === 'active' && (deps.projectScope ? deps.projectScope(project) : project.scope === 'identity-test'),
       'NO_ACCESS', '项目不可用。');
     if (project.siteRecordWriteMode === 'maintenance' || project.siteRecordWriteMode === 'stopped') {
       throw new AppError('SITE_RECORD_NOT_WRITABLE', '现场记录入口已停止写入，不能上传或发布。');
@@ -84,56 +85,15 @@ function createSiteRecordService(deps) {
     return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= max;
   }
 
-  // R4：有界全量读取。任何超过上限的集合都明确报错，不把「默认一页」当全量。
-  const READ_PAGE = 100;
-  const MAX_READ_PAGES = 20;
-  async function fetchAll(name, where, orderBy, source) {
-    const result = [];
-    for (let page = 0; page < MAX_READ_PAGES; page++) {
-      const rows = await findPage(name, where,
-        { orderBy, skip: page * READ_PAGE, limit: READ_PAGE }, source);
-      result.push(...rows);
-      if (rows.length < READ_PAGE) return result;
-    }
-    throw new AppError('DATASET_TOO_LARGE', '只读上下文超过有界查询上限，已停止，不把部分结果当全量。');
-  }
-  const byIdAsc = [{ field: '_id', direction: 'asc' }];
 
-  // 管家当日工种汇总的单一投影：应报＝当天在起止范围内、非休息/停工日（restDays）且状态
-  // active 的安排，按工种去重；已报＝上述工种中，同项目同一业务日已有正式师傅记录
-  // （kind='worker'）的工种，按发布时的安排快照取工种；巡检等其他类别、草稿与未发布影像
-  // 不进入记录集合，因此不计。上下文与独立只读入口共用这一个函数，不各自维护一套口径。
-  function buildTodayReport(all, records, today) {
-    const dueTrades = [];
-    for (const item of all) {
-      if (!item || item.status !== 'active') continue;
-      if (!(today >= item.startDate && today <= item.endDate)) continue;
-      if ((item.restDays || []).includes(today)) continue;
-      if (typeof item.trade !== 'string' || !item.trade || dueTrades.includes(item.trade)) continue;
-      dueTrades.push(item.trade);
-    }
-    const dueSet = new Set(dueTrades);
-    const doneSet = new Set();
-    for (const item of records) {
-      if (!item || item.kind !== 'worker' || item.date !== today) continue;
-      const snapshot = item.scheduleSnapshot;
-      const trade = snapshot && typeof snapshot.trade === 'string' ? snapshot.trade : '';
-      if (trade && dueSet.has(trade)) doneSet.add(trade);
-    }
-    return {
-      date: today,
-      dueCount: dueTrades.length,
-      doneCount: dueTrades.filter(trade => doneSet.has(trade)).length,
-      pendingCount: dueTrades.filter(trade => !doneSet.has(trade)).length,
-      // 逐工种的展示状态；顺序取安排的首现顺序，保证同一份数据每次一致。
-      trades: dueTrades.map(trade => ({ trade, state: doneSet.has(trade) ? 'updated' : 'pending' }))
-    };
-  }
 
   // R2：新模块共享写准入。可在事务内以 tx 作为 source 重新调用，防止事务开始前失权/停写竞争。
   // 返回完整作用域，prepare/confirm/publish 都把它绑定到意图与回执。
   // day 由调用方在本次事务尝试内取得（发布时刻导出的北京时间业务日）；未提供时才读当前时钟。
   async function assertWriteAdmission(event, actor, source, day) {
+    if (pilotRecordConfig) return pilotRecordAdmission(event, actor, source, {
+      config: pilotRecordConfig, now, get, check, projectAccess
+    });
     const { project, member } = await projectAccess(event.projectId, actor, source);
     assertSiteRecordWritable(project);
     // 管家现场巡检：不绑定师傅施工安排，只核实项目成员确有管家角色与已确认的阶段／工种。
@@ -161,6 +121,8 @@ function createSiteRecordService(deps) {
     check(schedule && schedule.projectId === event.projectId && schedule.status === 'active',
       'NO_ACCESS', '施工安排不存在或已取消。');
     check(schedule.version === event.scheduleVersion, 'VERSION_MISMATCH', '施工安排已调整，请返回重新进入。');
+    if (deps.mediaConfig?.release) check(schedule.workerUserId === actor.user._id,
+      'NO_ACCESS', '仅本次排工责任师傅可报工。');
     check(Array.isArray(member.trades) && member.trades.includes(schedule.trade),
       'WORKER_TRADE_MISMATCH', '本人获授权工种与该安排不一致。');
     if (typeof event.trade === 'string' && event.trade !== schedule.trade) {
@@ -186,7 +148,10 @@ function createSiteRecordService(deps) {
     const isWorker = !!(project.status === 'active' && member && member.status === 'active' && member.roles.includes('师傅'));
     const all = await fetchAll('schedules', { projectId: event.projectId, status: 'active' }, byIdAsc);
     const schedules = all.filter(item => today >= item.startDate && today <= item.endDate &&
-      !(item.restDays || []).includes(today) && trades.includes(item.trade))
+      !(item.restDays || []).includes(today) && trades.includes(item.trade) &&
+      (!deps.mediaConfig?.release || item.workerUserId === actor.user._id) && (!pilotRecordConfig ||
+        today === pilotRecordConfig.pilotAdmission.siteRecord.date && item._id === project.pilotFirstScheduleId &&
+        item.stage === '拆改' && item.trade === '拆改' && item.workerUserId === actor.user._id))
       .map(item => ({ id: item._id, trade: item.trade, stage: item.stage, content: item.content,
         startDate: item.startDate, endDate: item.endDate, expectedDate: item.expectedDate,
         restDays: item.restDays || [], version: item.version }));
@@ -206,10 +171,11 @@ function createSiteRecordService(deps) {
       // 不进入任何记录列表、公开报告或跨账号展示。
       actorUserId: actor.user._id,
       today, isWorker, trades, schedules, todayUpdated: updated,
+      ...(dailyPhotos() ? { dailyPhotos: true } : {}),
       // 仅对当前项目的有效管家附带；其他角色不返回该字段（页面据此区分「未知」与「零」）。
       ...(report ? { todayReport: report } : {}),
       // 管家现场巡检的可选阶段／工种：只在有效管家时下发；巡检走独立准入，不放宽师傅条件。
-      ...(isManager && project.status === 'active' ? { inspection: { stages: INSPECTION_STAGES, trades: INSPECTION_TRADES } } : {}),
+      ...(!pilotRecordConfig && isManager && project.status === 'active' ? { inspection: { stages: INSPECTION_STAGES, trades: INSPECTION_TRADES } } : {}),
       mediaRules: MEDIA_RULES,
       siteRecordWritable: writableState(project),
       schemaVersion: SITE_RECORD_SCHEMA_VERSION,
@@ -221,49 +187,95 @@ function createSiteRecordService(deps) {
     };
   }
 
-  // 管家当日工种上报的独立只读入口。媒体固化关闭时仍可用：本动作不在媒体写动作表内，
-  // 也只读取安排与已发布记录，不查媒体资产、不返回上传意图/路径/正文/链接/成员编号，
-  // 不进入媒体上下文、检测或发布流程。
-  // 项目访问权之外再确认「当前有效成员确有管家角色」；负责人特权只保证项目可访问，
-  // 不等于具备管家角色，因此负责人本身不满足该入口。
-  async function todayTradeReport(event, actor) {
-    const { project, member } = await projectAccess(event.projectId, actor);
-    check(member && member.status === 'active' && Array.isArray(member.roles) &&
-      member.roles.includes('管家'), 'NO_ACCESS', '仅该项目管家可查看今日工种上报。');
-    const today = beijingDay();
-    const all = await fetchAll('schedules', { projectId: event.projectId, status: 'active' }, byIdAsc);
-    // 只取本项目、服务器当天、师傅记录：日筛选在查询条件里完成，历史记录不再进入
-    // 有界读取的页数预算；超过上限仍按 DATASET_TOO_LARGE 拒绝，不把部分结果当全量。
-    const records = await fetchAll('site_records',
-      { projectId: event.projectId, kind: 'worker', date: today }, byIdAsc);
-    return {
-      project: { id: project._id, name: project.name },
-      today,
-      todayReport: buildTodayReport(all, records, today)
-    };
+
+  function photoId(scope, slot) {
+    // 每份安排每日只有一组编号。版本和责任人另外核验，改派或改版不能再占当天名额。
+    return 'mu_' + hash(JSON.stringify([scope.projectId, scope.scheduleId,
+      scope.businessDate === undefined ? scope.scheduleVersion : scope.businessDate, slot])).slice(0, 40);
+  }
+  async function dailyPhotoPublished(scope) {
+    if (!dailyPhotos()) return false;
+    const claim = await get('media_assets', photoId(scope, 0));
+    return !!claim?.recordId;
+  }
+
+  async function dailyClaim(admitted, requestId, slot, tx) {
+    const { project, scope } = admitted;
+    const claim = await get('media_assets', photoId(scope, 0), tx);
+    if (claim) {
+      check(claim.photoSlot === 0 && claim.projectId === scope.projectId &&
+        claim.requestId === requestId && claim.ownerUserId === scope.ownerUserId &&
+        claim.ownerOpenid === scope.ownerOpenid && sameIntentBinding(claim, scope),
+      'BAD_INPUT', '当天已有一笔现场照片申请，请核对原笔。');
+      return claim;
+    }
+    check(slot === 0, 'BAD_INPUT', '请先办理当天第一张现场照片。');
+    const legacyId = project.pilotOpeningPhotoRequest;
+    if (legacyId) {
+      const receipt = await get('site_record_receipts', receiptKey(legacyId), tx);
+      const legacyScope = { ...scope, businessDate: undefined };
+      const first = receipt ? null : await get('media_assets', photoId(legacyScope, 0), tx);
+      const firstAt = first?.projectId === scope.projectId && first.requestId === legacyId && first.scheduleId === scope.scheduleId
+        ? Date.parse(first.createdAt) : NaN;
+      const legacyDay = receipt?.payload?.projectId === scope.projectId && receipt.payload.scheduleId === scope.scheduleId
+        ? receipt.result?.date : Number.isFinite(firstAt) ? beijingDayOf(new Date(firstAt)) : undefined;
+      check(typeof legacyDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(legacyDay) && legacyDay < scope.businessDate,
+        'BAD_INPUT', '旧现场照片申请尚待核对，或已占用当天名额。');
+    }
+    return null;
   }
 
   async function prepareUpload(event, actor) {
     requireMediaPersist();
     check(shortText(event.requestId, 160), 'BAD_INPUT', '提交编号缺失。');
+    if (deps.mediaConfig?.release) check(event.declared?.source === 'camera' &&
+      (event.declared.mediaType !== 'image' || event.declared.contentType === 'image/jpeg') && /^[a-zA-Z0-9_-]{1,160}$/.test(event.requestId) &&
+      typeof event.contentDigest === 'string' && /^[a-f0-9]{64}$/.test(event.contentDigest),
+    'MEDIA_DECLARATION_MISMATCH', '请核对拍摄文件和本次编号。');
     check(validDeclaredMedia(event.declared), 'BAD_INPUT', '影像声明不符合照片／视频规则。');
     // 事务外快速失败；事务内还要重新核验一次。
-    await assertWriteAdmission(event, actor);
+    const initial = await assertWriteAdmission(event, actor);
     check(!(await get('site_record_receipts', receiptKey(event.requestId))),
       'REQUEST_ID_ALREADY_PUBLISHED', '该提交编号已发布，请返回列表核对。');
     const others = await find('media_assets', { requestId: event.requestId });
-    check(others.every(item => item.ownerUserId === actor.user._id && item.projectId === event.projectId),
+    check(others.every(item => item.ownerUserId === actor.user._id && item.projectId === event.projectId &&
+      (!dailyPhotos() || item.businessDate === initial.scope.businessDate)),
       'MEDIA_INTENT_OWNER_MISMATCH', '提交编号已被其他账号或项目使用。');
-    const uploadId = nextId('mu');
+    check(controlledPhotos === (event.photoSlot !== undefined), 'ENTRY_DISABLED', '现场照片收件配置与页面不一致。');
+    check(dailyPhotos() || event.businessDate === undefined, 'ENTRY_DISABLED', '按日收件配置与页面不一致。');
+    if (controlledPhotos) check(Number.isInteger(event.photoSlot) && event.photoSlot >= 0 && event.photoSlot < 3 &&
+      event.declared.mediaType === 'image' && event.declared.contentType === 'image/jpeg' &&
+      event.declared.bytes <= maxPhotoBytes && /^[a-f0-9]{64}$/.test(event.photoDigest),
+    'BAD_INPUT', '本次只收三张现场 JPEG 照片，每张最多 512 KiB。');
+    const uploadId = controlledPhotos ? photoId(initial.scope, event.photoSlot) : nextId('mu');
     const cloudPath = buildCloudPath(event.projectId, event.requestId, uploadId, event.declared.mediaType);
-    check((await find('media_assets', { cloudPath })).length === 0,
+    check(controlledPhotos || (await find('media_assets', { cloudPath })).length === 0,
       'SERVER_ERROR', '一次性上传路径冲突，已停止。');
-    const expiresAt = new Date(now().getTime() + MEDIA_RULES.UPLOAD_INTENT_TTL_SECONDS * 1000).toISOString();
+    const expiresAt = new Date(Math.min(now().getTime() + MEDIA_RULES.UPLOAD_INTENT_TTL_SECONDS * 1000,
+      deps.mediaConfig?.release ? Date.parse(beijingDay() + 'T16:00:00Z') : Infinity,
+      photoWindow?.endsAtMs ?? Infinity,
+      dailyPhotos() ? Date.parse(initial.scope.businessDate + 'T16:00:00Z') : Infinity)).toISOString();
     return transaction(async tx => {
       // R2：关键事务内复核准入，事务开始前发生的停写/移出/安排变更在这里被拒绝。
       const admitted = await assertWriteAdmission(event, actor, tx);
       check(!(await get('site_record_receipts', receiptKey(event.requestId), tx)),
         'REQUEST_ID_ALREADY_PUBLISHED', '该提交编号已发布，请返回列表核对。');
+      if (controlledPhotos) {
+        const claim = admitted.project.pilotOpeningPhotoRequest;
+        if (dailyPhotos()) await dailyClaim(admitted, event.requestId, event.photoSlot, tx);
+        else check(!claim || claim === event.requestId, 'BAD_INPUT', '该安排已有一笔现场照片申请，请核对原笔。');
+        const previous = await get('media_assets', uploadId, tx);
+        if (previous) {
+          check(previous.ownerUserId === actor.user._id && previous.requestId === event.requestId &&
+            (!dailyPhotos() || (previous.projectId === event.projectId && sameIntentBinding(previous, admitted.scope))) &&
+            previous.photoDigest === event.photoDigest && previous.declared.bytes === event.declared.bytes &&
+            previous.capturedAt === event.declared.capturedAt, 'MEDIA_DECLARATION_MISMATCH', '本编号已绑定其他原件。');
+          return { uploadId, cloudPath, expiresAt: previous.expiresAt, controlledPhotos: true };
+        }
+        if (dailyPhotos()) check(now().getTime() < Date.parse(expiresAt),
+          'MEDIA_INTENT_EXPIRED', '签发时原许可已到期。');
+        if (!dailyPhotos() && !claim) await update('projects', event.projectId, { pilotOpeningPhotoRequest: event.requestId }, tx);
+      }
       await add('media_assets', {
         _id: uploadId, projectId: event.projectId, requestId: event.requestId,
         ownerUserId: admitted.scope.ownerUserId, ownerOpenid: admitted.scope.ownerOpenid,
@@ -272,18 +284,65 @@ function createSiteRecordService(deps) {
         // 巡检意图额外绑定类别与阶段；师傅记录不写这两个字段，保持既有存储形状。
         ...(admitted.scope.mode === INSPECTION_MODE
           ? { mode: INSPECTION_MODE, stage: admitted.scope.stage } : {}),
+        ...(controlledPhotos ? { photoSlot: event.photoSlot, photoDigest: event.photoDigest, photoDelivery: 'prepared' } : {}),
+        ...(dailyPhotos() ? { businessDate: admitted.scope.businessDate } : {}),
         status: 'pending', mediaType: event.declared.mediaType,
+        ...(deps.mediaConfig?.release ? { contentDigest: event.contentDigest, captureDay: beijingDay() } : {}),
         cloudPath, declared: event.declared, capturedAt: event.declared.capturedAt,
         createdAt: at(), expiresAt, recordId: null, fileID: null,
         // 状态字段显式 null：真实 SDK 下 null→对象必须用整字段 set（R5 教训），
         // 普通嵌套对象会失败。其余新增事实字段不预置 null，避免同类失败。
         finalization: null
       }, tx);
-      return { uploadId, cloudPath, expiresAt, mediaType: event.declared.mediaType,
+      return { uploadId, cloudPath, expiresAt, ...(controlledPhotos ? { controlledPhotos: true } : {}), mediaType: event.declared.mediaType,
         maxFileBytes: MEDIA_RULES.MAX_FILE_BYTES,
         expectedEnv: envId || '', scheduleId: admitted.scope.scheduleId,
         scheduleVersion: admitted.scope.scheduleVersion, trade: admitted.scope.trade };
     });
+  }
+
+  async function receivePhoto(event, actor) {
+    check(controlledPhotos && shortText(event.uploadId, 160) && typeof event.photoBase64 === 'string' &&
+      event.photoBase64.length <= 4 * Math.ceil(maxPhotoBytes / 3), 'BAD_INPUT', '现场收件参数无效。');
+    const bytes = Buffer.from(event.photoBase64, 'base64');
+    check(bytes.length > 0 && bytes.length <= maxPhotoBytes && bytes.toString('base64') === event.photoBase64,
+      'BAD_INPUT', '照片数据无效。');
+    const asset = await transaction(async tx => {
+      const admitted = await assertWriteAdmission(event, actor, tx);
+      const { project, scope } = admitted;
+      const row = await get('media_assets', event.uploadId, tx);
+      check(row && (dailyPhotos() ? Number.isInteger(row.photoSlot) && row.photoSlot >= 0 && row.photoSlot < 3 &&
+        row._id === photoId(scope, row.photoSlot) && sameIntentBinding(row, scope) && row.ownerOpenid === scope.ownerOpenid
+        : project.pilotOpeningPhotoRequest === event.requestId) && row.projectId === event.projectId &&
+        row.requestId === event.requestId && row.ownerUserId === actor.user._id && row.scheduleId === event.scheduleId &&
+        row.scheduleVersion === event.scheduleVersion && row.photoDigest === hash(bytes) &&
+        row.declared.bytes === bytes.length, 'MEDIA_DECLARATION_MISMATCH', '照片与本人原笔不符。');
+      if (dailyPhotos()) check(await dailyClaim(admitted, event.requestId, row.photoSlot, tx),
+        'MEDIA_DECLARATION_MISMATCH', '找不到当天原照片申请。');
+      if (row.photoDelivery !== 'received') {
+        check(row.photoDelivery === 'prepared', 'UPLOAD_UNKNOWN', '原照片收件结果待核对。');
+        check(now().getTime() < Date.parse(row.expiresAt), 'MEDIA_INTENT_EXPIRED', '照片许可已到期。');
+        await update('media_assets', row._id, { photoDelivery: 'sending' }, tx);
+      }
+      return row;
+    });
+    if (asset.photoDelivery !== 'received') {
+      if (dailyPhotos()) await assertWriteAdmission(event, actor);
+      const start = now().getTime();
+      const end = Math.min(Date.parse(asset.expiresAt), pilotRecordConfig.pilotAdmission.siteRecord.endsAtMs);
+      const post = deps.postPilotPhoto || require('./cos-photo-form').postPhoto;
+      const status = start < end ? await post({ bucket: pilotRecordConfig.bucket, key: asset.cloudPath, bytes, start, end }) : 410;
+      check(status === 204, 'UPLOAD_UNKNOWN', '原照片收件结果待核对。');
+      if (dailyPhotos()) {
+        await transaction(async tx => {
+          await assertWriteAdmission(event, actor, tx);
+          check(now().getTime() < Date.parse(asset.expiresAt), 'MEDIA_INTENT_EXPIRED', '照片许可已到期，保留原收件。');
+          await update('media_assets', asset._id, { photoDelivery: 'received' }, tx);
+        });
+      } else await update('media_assets', asset._id, { photoDelivery: 'received' });
+    }
+    return { projectId: event.projectId, uploadId: asset._id,
+      fileID: `cloud://${envId}.${pilotRecordConfig.bucket}/${asset.cloudPath}` };
   }
 
   // 旧确认入口「收敛到同一安全逻辑」：不再用 headObject 自证并把资产写成 confirmed，
@@ -310,11 +369,6 @@ function createSiteRecordService(deps) {
     return await mediaPersist.result(event, actor);
   }
 
-  function publicMedia(item) {
-    return { id: item.id, mediaType: item.mediaType, capturedAt: item.capturedAt,
-      durationSeconds: item.durationSeconds === undefined ? 0 : item.durationSeconds,
-      watermarkText: item.watermarkText || '' };
-  }
 
   function recordMedia(item) {
     return { id: item._id, fileID: item.finalFileID, finalFileID: item.finalFileID, mediaType: item.mediaType,
@@ -325,29 +379,13 @@ function createSiteRecordService(deps) {
         ? `拍摄时间 ${item.capturedAt}` : `录制时间 ${item.capturedAt} · ${item.declared.durationSeconds} 秒` };
   }
 
-  function publicRecord(record) {
-    // 展示层收敛完整内部编号：数据库里的冻结快照保持原始字段不变。
-    const snap = { ...(record.scheduleSnapshot || {}) };
-    const workerLabel = safeLabel(snap.workerUserId);
-    delete snap.workerUserId;
-    snap.workerLabel = workerLabel;
-    return {
-      id: record._id, projectId: record.projectId, date: record.date,
-      publishedAt: record.publishedAt, location: record.location, note: record.note,
-      authorLabel: safeLabel(record.authorLabel || record.authorUserId), actorRole: record.actorRole,
-      kind: record.kind,
-      scheduleSnapshot: snap,
-      media: (record.media || []).map(publicMedia),
-      ...(record.mediaVersion !== undefined ? { mediaVersion: record.mediaVersion } : {}),
-      ...(record.correctionPending === true ? { correctionPending: true } : {})
-    };
-  }
 
   // 回执负载规范化：只包含业务字段，绑定原用户与原内容，不含客户端自报标志。
   // 巡检用类别＋阶段＋工种标识业务对象（没有师傅安排），师傅记录沿用安排与版本。
   function canonicalPayload(event) {
     return {
       projectId: event.projectId, requestId: event.requestId,
+      ...(event.businessDate !== undefined ? { businessDate: event.businessDate } : {}),
       ...(event.mode === INSPECTION_MODE
         ? { mode: INSPECTION_MODE, stage: event.stage, trade: event.trade }
         : { scheduleId: event.scheduleId, scheduleVersion: event.scheduleVersion }),
@@ -407,13 +445,14 @@ function createSiteRecordService(deps) {
         asset.trade === scope.trade;
     }
     return asset.scheduleId === scope.scheduleId &&
-      asset.scheduleVersion === scope.scheduleVersion && asset.trade === scope.trade;
+      asset.scheduleVersion === scope.scheduleVersion && asset.trade === scope.trade &&
+      asset.businessDate === scope.businessDate;
   }
 
-  async function publish(event, actor) {
-    // 事务外快速失败：先确认当前微信账号仍有该项目访问权。
-    await projectAccess(event.projectId, actor);
+  function validatedPublishPayload(event) {
     check(shortText(event.requestId, 160), 'BAD_INPUT', '发布字段缺失。');
+    if (event.businessDate !== undefined) check(typeof event.businessDate === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(event.businessDate), 'BAD_INPUT', '报工日期无效。');
     if (event.mode !== INSPECTION_MODE) {
       check(shortText(event.scheduleId, 100) &&
         Number.isInteger(event.scheduleVersion) && event.scheduleVersion >= 1,
@@ -424,7 +463,33 @@ function createSiteRecordService(deps) {
     const declaredList = event.media.map(item => item && item.declared);
     const mediaErrorText = mediaListError(declaredList);
     check(!mediaErrorText, 'BAD_INPUT', mediaErrorText);
-    const payload = canonicalPayload(event);
+    return canonicalPayload(event);
+  }
+
+  function verifiedPublishReceipt(receipt, actor, digest) {
+    check(receipt.ownerUserId === actor.user._id && receipt.ownerOpenid === actor.user.openid,
+      'RECEIPT_OWNER_MISMATCH', '该提交编号属于其他微信账号，不能恢复。');
+    check(receipt.payloadHash === digest, 'REQUEST_ID_REUSED_DIFFERENT_PAYLOAD',
+      '该提交编号已用于不同内容，不能重复发布。');
+    return { ...receipt.result, recovered: true, readOnly: true };
+  }
+
+  async function readPublishReceipt(event, actor) {
+    const payload = validatedPublishPayload(event);
+    const digest = hash(JSON.stringify(payload));
+    return transaction(async tx => {
+      await projectAccess(event.projectId, actor, tx);
+      const receipt = await get('site_record_receipts', receiptKey(event.requestId), tx);
+      check(receipt, 'SITE_RECORD_RECEIPT_NOT_FOUND', '暂无可信发布回执，请保留本机原笔。');
+      return { ...verifiedPublishReceipt(receipt, actor, digest), projectId: event.projectId,
+        requestId: event.requestId, actorUserId: actor.user._id };
+    });
+  }
+
+  async function publish(event, actor) {
+    // 事务外快速失败：先确认当前微信账号仍有该项目访问权。
+    await projectAccess(event.projectId, actor);
+    const payload = validatedPublishPayload(event);
     const digest = hash(JSON.stringify(payload));
     const key = receiptKey(event.requestId);
 
@@ -448,17 +513,18 @@ function createSiteRecordService(deps) {
       const live = await projectAccess(event.projectId, actor, tx);
       // ② 事务内重新查本人回执：同号同负载只读恢复，异负载拒绝。
       const existing = await get('site_record_receipts', key, tx);
-      if (existing) {
-        check(existing.ownerUserId === actor.user._id && existing.ownerOpenid === actor.user.openid,
-          'RECEIPT_OWNER_MISMATCH', '该提交编号属于其他微信账号，不能恢复。');
-        check(existing.payloadHash === digest, 'REQUEST_ID_REUSED_DIFFERENT_PAYLOAD',
-          '该提交编号已用于不同内容，不能重复发布。');
-        return { ...existing.result, recovered: true, readOnly: true };
-      }
+      if (existing) return verifiedPublishReceipt(existing, actor, digest);
       // ③ 新写：事务内再复核停写/结构版本/安排/工种/版本；不重置或迁移 epoch 字段。
       assertSiteRecordWritable(live.project);
       const finalAdmission = await assertWriteAdmission(event, actor, tx, today);
-      check(Number.isInteger(live.project.siteRecordEpoch) && live.project.siteRecordEpoch >= 0,
+      const claim = dailyPhotos() ? await dailyClaim(finalAdmission, event.requestId, 0, tx) : null;
+      if (controlledPhotos) check((dailyPhotos() ? claim && !claim.recordId && finalAdmission.scope.businessDate === today
+        : live.project.pilotOpeningPhotoRequest === event.requestId) &&
+        event.media.length === 3 && observed?.every(({ asset }, index) => asset.photoSlot === index &&
+          asset.photoDelivery === 'received' && asset.photoDigest === asset.frozen?.sha256),
+      'MEDIA_NOT_CONFIRMED', '请按原顺序核对本笔的三张现场照片。');
+      const recordEpoch = pilotRecordConfig ? (live.project.siteRecordEpoch ?? 0) : live.project.siteRecordEpoch;
+      check(Number.isInteger(recordEpoch) && recordEpoch >= 0,
         'SITE_RECORD_NOT_READY', '项目现场记录并发版本未准备，请联系负责人完成就绪配置；不自动迁移。');
       check(observed && observed.length === event.media.length, 'MEDIA_NOT_CONFIRMED',
         '缺少事务外正式候选只读观察，已停止。');
@@ -469,6 +535,7 @@ function createSiteRecordService(deps) {
           '发布负载与只读观察不一致。');
         const current = await get('media_assets', row.asset._id, tx);
         check(current && current.status === 'confirmed' && !current.recordId &&
+          (!deps.mediaConfig?.release || current.captureDay === today && current.contentDigest === current.frozen?.sha256) &&
           current.attemptId === row.asset.attemptId &&
           current.finalFileID === row.asset.finalFileID &&
           current.frozen && current.frozen.sha256 === row.asset.frozen.sha256 &&
@@ -484,7 +551,8 @@ function createSiteRecordService(deps) {
       // ④ 在同一 projects 文档真实递增 siteRecordEpoch，与成员/停写/准备动作
       // 形成共享文档写冲突点；MemoryDb 只验证事务内复核，不代替真实平台冲突证明。
       await update('projects', event.projectId,
-        { siteRecordEpoch: live.project.siteRecordEpoch + 1 }, tx);
+        { siteRecordEpoch: recordEpoch + 1,
+          ...(pilotRecordConfig && live.project.siteRecordSchemaVersion === undefined ? { siteRecordSchemaVersion: SITE_RECORD_SCHEMA_VERSION } : {}) }, tx);
       const inspection = finalAdmission.scope.mode === INSPECTION_MODE;
       const schedule = finalAdmission.schedule;
       const snapshot = inspection
@@ -532,76 +600,10 @@ function createSiteRecordService(deps) {
     });
   }
 
-  async function list(event, actor) {
-    const { member } = await projectAccess(event.projectId, actor);
-    const where = { projectId: event.projectId };
-    if (event.correctionPending === true) {
-      check(hasRole(member, '管家'), 'NO_ACCESS', '仅在册管家可查看待确认更正。');
-      where.correctionPending = true;
-    }
-    const start = Number.isInteger(event.cursor) && event.cursor >= 0 ? event.cursor : 0;
-    const limit = Number.isInteger(event.limit) ? Math.max(1, Math.min(event.limit, 50)) : 20;
-    // R4：服务端稳定排序 + 有界分页查询（多取一条判断 hasMore），不再先截断后排序。
-    const rows = await findPage('site_records', where,
-      { orderBy: [{ field: 'publishedAt', direction: 'desc' }, { field: '_id', direction: 'desc' }],
-        skip: start, limit: limit + 1 });
-    const hasMore = rows.length > limit;
-    const page = rows.slice(0, limit);
-    return { records: page.map(record => ({
-      ...publicRecord(record),
-      ...(record.kind === 'inspection' && record.pendingCorrectionId && hasRole(member, '管家')
-        ? { pendingInspectionCorrectionId: record.pendingCorrectionId } : {})
-    })),
-      pagination: { hasMore, nextCursor: start + page.length, limit } };
-  }
-
-  async function getDetail(event, actor) {
-    await projectAccess(event.projectId, actor);
-    const record = await get('site_records', event.recordId);
-    check(record && record.projectId === event.projectId, 'NO_ACCESS', '找不到该项目下的现场记录。');
-    return { record: publicRecord(record) };
-  }
-
-  async function mediaAccess(event, actor) {
-    // 每次换取访问方式都先校验当前成员；只从「已发布记录」解析正式候选对象，
-    // 不接受客户端任意 fileID；未发布候选不签发链接。
-    check(event.expectedActorUserId === undefined || event.expectedActorUserId === actor.user._id,
-      'NO_ACCESS', '页面账号已变化，请重新打开原记录。');
-    await projectAccess(event.projectId, actor);
-    check(storage && typeof storage.createTempURL === 'function',
-      'STORAGE_UNAVAILABLE', '对象存储边界未接入，已停止。');
-    const record = await get('site_records', event.recordId);
-    check(record && record.projectId === event.projectId, 'NO_ACCESS', '找不到该项目下的现场记录。');
-    const exact = event.mediaVersion !== undefined || event.correctionId !== undefined;
-    const media = exact ? await corrections.resolveMedia(event, actor, record)
-      : (record.media || []).find(item => item.id === event.mediaId);
-    check(media && media.finalFileID, 'NO_ACCESS', '找不到该记录下已固化的正式影像。');
-    const temp = await storage.createTempURL({ fileID: media.finalFileID,
-      maxAgeSeconds: MEDIA_RULES.TEMP_URL_MAX_AGE_SECONDS });
-    check(temp && typeof temp.url === 'string' && temp.url, 'SERVER_ERROR', '临时链接换取失败。');
-    const requestedMaxAgeSeconds = MEDIA_RULES.TEMP_URL_MAX_AGE_SECONDS;
-    // 三分列：请求期限、平台返回值、实际过期验证。真实 SDK 只返回请求参数，
-    // 不提供「平台已核实的到期时间」；未取得平台证明时平台值一律 null，不把请求 600 秒
-    // 当作平台返回 600 秒，也不写保证到期时间。
-    const platformMaxAgeSeconds = temp.platformMaxAgeSeconds !== undefined &&
-      temp.platformMaxAgeVerified === true ? temp.platformMaxAgeSeconds : null;
-    return {
-      url: temp.url, mediaId: media.id, mediaType: media.mediaType,
-      ...(exact ? { projectId: event.projectId, recordId: record._id, mediaVersion: event.mediaVersion,
-        ...(record.kind === 'inspection' ? { recordKind: record.kind } : {}),
-        ...(event.correctionId !== undefined ? { correctionId: event.correctionId } : {}) } : {}),
-      maxAgeSeconds: requestedMaxAgeSeconds,
-      requestedMaxAgeSeconds, platformMaxAgeSeconds,
-      expiresAtVerified: false,
-      expiresAt: null,
-      expiryEvidence: '请求期限与平台返回期限分列；实际到期时间未经平台验证，不保证该时间点失效。',
-      boundary: '链接为短期授权；已发出链接在有效期内仍可访问，成员被移出或权限变化不能抹除已发出的链接或本机已下载副本。'
-    };
-  }
 
   const corrections = createCorrections({ ...deps, assertWritable: assertSiteRecordWritable, writableState,
     publicRecord, publicMedia, recordMedia, observeFinalCandidates, requireMediaPersist, safeLabel });
-  return { getContext, todayTradeReport, prepareUpload, confirmUpload, uploadResult, publish, list, getDetail,
+  return { getContext, todayTradeReport, prepareUpload, receivePhoto, confirmUpload, uploadResult, publish, readPublishReceipt, dailyPhotoPublished, list, getDetail,
     mediaAccess, correctionActions: corrections.actions, SITE_RECORD_SCHEMA_VERSION, assertSiteRecordWritable, canonicalPayload };
 }
 

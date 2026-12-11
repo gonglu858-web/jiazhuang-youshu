@@ -170,7 +170,7 @@ function verifyReadBack({ readBack, snapshot, fileID, config, expectedCloudPath,
 function createMediaPersist(deps) {
   const {
     get, find, update, transaction, now, at, nextId, check, AppError,
-    projectAccess, assertWriteAdmission, assertTrialAsset, assertOriginalReportTrialAsset,
+    projectAccess, assertWriteAdmission, assertTrialAsset, assertOriginalReportTrialAsset, assertSingleDemolitionAsset,
     setField, config, boundaries
   } = deps;
 
@@ -204,6 +204,7 @@ function createMediaPersist(deps) {
     return { projectId: asset.projectId, ownerUserId: asset.ownerUserId,
       ownerOpenid: asset.ownerOpenid, scheduleId: asset.scheduleId,
       scheduleVersion: asset.scheduleVersion, trade: asset.trade,
+      ...(asset.businessDate === undefined ? {} : { businessDate: asset.businessDate }),
       ...(asset.mode === 'siteRecordCorrection' ? { mode: asset.mode, requestId: asset.requestId,
         correctionRecordId: asset.correctionRecordId, mediaVersion: asset.mediaVersion,
         replacedMediaId: asset.replacedMediaId,
@@ -248,7 +249,8 @@ function createMediaPersist(deps) {
         asset.trade === scope.trade;
     }
     return asset.scheduleId === scope.scheduleId &&
-      asset.scheduleVersion === scope.scheduleVersion && asset.trade === scope.trade;
+      asset.scheduleVersion === scope.scheduleVersion && asset.trade === scope.trade &&
+      asset.businessDate === scope.businessDate;
   }
   // 本次确认请求声明的绑定与既有意图是否一致。只比对事实，不读停写/到期状态，
   // 因此「正确原意图」在停写或意图到期后仍能核对既有结果；不一致则在复用前拒绝。
@@ -279,6 +281,7 @@ function createMediaPersist(deps) {
     const eventInspection = kind(event) === 'inspection';
     if (assetInspection) return event.stage === asset.stage && event.trade === asset.trade;
     return event.scheduleId === asset.scheduleId && event.scheduleVersion === asset.scheduleVersion &&
+      event.businessDate === asset.businessDate &&
       (event.trade === undefined || event.trade === asset.trade);
   }
   // 上传响应丢失时客户端没有 fileID：只由服务端从已保存的意图事实回传上传坐标，
@@ -406,6 +409,11 @@ function createMediaPersist(deps) {
   }
 
   async function checkTrialAsset(asset, actor, source) {
+    if (asset.photoSlot !== undefined && config.pilotAdmission?.siteRecord?.dailyPhotos === true) {
+      await assertWriteAdmission(asset, actor, source);
+      check(Date.parse(asset.expiresAt) > now().getTime(), 'MEDIA_INTENT_EXPIRED', '原照片许可已到期。');
+      return;
+    }
     if (asset.pilotStage === true) {
       await assertWriteAdmission(asset, actor, source);
       check(asset.pilotPhotoReceived === true, 'MEDIA_INTENT_STATE_INVALID', '请先核实原照片收件。');
@@ -491,9 +499,11 @@ function createMediaPersist(deps) {
       asset.ownerUserId === actor.user._id && asset.ownerOpenid === actor.user.openid &&
       asset.requestId === event.requestId,
     'MEDIA_INTENT_NOT_FOUND', '找不到本人该项目的上传意图。');
+    assertSingleDemolitionAsset?.(asset);
+    check(event.businessDate === asset.businessDate, 'MEDIA_INTENT_BINDING_MISMATCH', '照片核对日期与原意图不一致。');
     await assertRectificationWindow(asset, actor);
     const boundModes = ['stageAcceptance', 'materialBatch', 'extraWork', 'warrantyReport', 'siteRecordCorrection'];
-    if (config.originalReportTrial != null || boundModes.includes(asset.mode) || boundModes.includes(event.mode)) {
+    if (config.release || config.originalReportTrial != null || boundModes.includes(asset.mode) || boundModes.includes(event.mode)) {
       check(sameDeclaredBinding(event, asset), 'MEDIA_INTENT_BINDING_MISMATCH',
         '本次核对与原始照片登记编号不一致。');
     }
@@ -505,6 +515,18 @@ function createMediaPersist(deps) {
         note: '原尝试已确认；只读结果，不重复写入。' };
     }
     if (!f || f.state === 'pending') {
+      // 手机已发但没收到上传响应。仅核对原意图坐标和字节，不在查询时固化或重传。
+      if (config.release && (!asset.mode || asset.mode === 'inspection') && event.checkDelivery === true &&
+          asset.contentDigest && Date.parse(asset.expiresAt) > now().getTime()) {
+        const uploadFileID = coordOf(config, asset.cloudPath);
+        const fact = await boundaries.readTemp({ fileID: uploadFileID, cloudPath: asset.cloudPath });
+        if (Buffer.isBuffer(fact?.bytes) && fact.bytes.length === asset.declared.bytes &&
+            sha256Of(fact.bytes) === asset.contentDigest && Date.parse(asset.expiresAt) > now().getTime()) {
+          await assertWriteAdmission(event, actor);
+          return { found: true, readOnly: true, objectRead: true, dbPatched: false, state: 'received',
+            uploadId: asset._id, requestId: asset.requestId, uploadFileID };
+        }
+      }
       return { found: false, readOnly: true, objectRead: false, dbPatched: false,
         uploadId: asset._id, requestId: asset.requestId, attemptId: asset.attemptId || null,
         state: f ? f.state : 'pending', reason: 'FINALIZATION_UNCONFIRMED',
@@ -550,6 +572,8 @@ function createMediaPersist(deps) {
       event.mode === 'stageAcceptance' ? event.stage : '');
     check(asset.ownerUserId === actor.user._id && asset.ownerOpenid === actor.user.openid,
       'MEDIA_INTENT_OWNER_MISMATCH', '上传意图不属于当前微信账号。');
+    assertSingleDemolitionAsset?.(asset);
+    const single = asset.stagePhotoSlot !== undefined;
     await assertRectificationWindow(asset, actor);
     // 复用已确认结果或恢复冻结结果之前，先核对本次声明的绑定与既有意图：
     // 同一张影像换阶段／工种／安排时，重复确认不得把它当作「已确认」返回。
@@ -557,6 +581,9 @@ function createMediaPersist(deps) {
       '本次确认的类别、阶段、工种或安排与上传意图不一致。');
     if (asset.pilotStage === true) check(asset.pilotPhotoReceived === true,
       'MEDIA_INTENT_STATE_INVALID', '请先按原编号完成试点照片收件。');
+    if (asset.photoSlot !== undefined || config.pilotAdmission?.siteRecord?.controlledPhotos === true) {
+      check(asset.photoDelivery === 'received', 'MEDIA_INTENT_STATE_INVALID', '请先核实本笔照片收件。');
+    }
     if (config.originalReportTrial != null && event.fileID !== undefined) {
       assertSource(event.fileID, { expectedEnv: config.envId, expectedBucket: config.bucket,
         expectedCloudPath: asset.cloudPath, check });
@@ -598,7 +625,8 @@ function createMediaPersist(deps) {
       cloudPath: expectedTempPath, maxBytes: config.maxFileBytes,
       totalTimeoutMs: config.readTotalTimeoutMs, idleTimeoutMs: config.readIdleTimeoutMs });
     if (correctionReceiver) {
-      check(receivedInTime(temp?.correctionReceipt, asset, config, now()),
+      check(config.release ? Date.parse(asset.expiresAt) > now().getTime()
+        : receivedInTime(temp?.correctionReceipt, asset, config, now()),
         'SITE_CORRECTION_UPLOAD_UNCERTAIN', '未能核实原影像的收件凭据。');
       check(Buffer.isBuffer(temp?.bytes) && sha256Of(temp.bytes) === asset.contentDigest,
         'MEDIA_DECLARATION_MISMATCH', '收件内容与补拍原文件不一致。');
@@ -615,9 +643,15 @@ function createMediaPersist(deps) {
     // 内容类型由声明与实际检测共同核对，绝不要求链接自报创建者/MIME/版本。
     check(temp && temp.factsAvailable === true, 'MEDIA_FACT_UNAVAILABLE',
       '临时对象来源或长度事实不可核实，已停止。');
+    if (config.release && (!asset.mode || asset.mode === 'inspection')) {
+      check(Buffer.isBuffer(temp?.bytes) && sha256Of(temp.bytes) === asset.contentDigest,
+        'MEDIA_DECLARATION_MISMATCH', '临时影像与本次拍摄内容不符。');
+    }
     const frozen = verifyTempBytes({ bytes: temp.bytes, declared: asset.declared,
       mediaType: asset.mediaType, config, check });
 
+    if (asset.photoSlot !== undefined) check(asset.photoDigest === frozen.snapshot.sha256,
+      'PHOTO_DIGEST_MISMATCH', '开工照片内容与本笔原件不符。');
     if (asset.photoSha256 !== undefined || config.demolitionTrial?.route === 'carpentryResume') {
       check(asset.photoSha256 === frozen.snapshot.sha256, 'PHOTO_DIGEST_MISMATCH', '原照片内容与准备记录不符。');
     }
@@ -676,6 +710,10 @@ function createMediaPersist(deps) {
         if (asset.mode === 'warrantyReport') check(live.cloudPath === expectedTempPath && live.expiresAt === asset.expiresAt &&
           live.receiverRequired === asset.receiverRequired && (live.receiverRequired === true || Date.parse(live.expiresAt) > now().getTime()),
           'MEDIA_INTENT_EXPIRED', '原上传许可已变化或已到期。');
+        if (config.release && asset.mode !== 'stageAcceptance') {
+          check(live.expiresAt === asset.expiresAt && Date.parse(live.expiresAt) > now().getTime() &&
+            live.contentDigest === asset.contentDigest, 'MEDIA_INTENT_EXPIRED', '影像许可已变化或到期，请核对原笔。');
+        }
         if (correctionReceiver) check(live.cloudPath === expectedTempPath && live.expiresAt === asset.expiresAt &&
           live.permitGeneration === asset.permitGeneration && live.contentDigest === asset.contentDigest,
         'MEDIA_INTENT_BINDING_MISMATCH', '原收件许可已变化，请重新核对。');
@@ -717,18 +755,21 @@ function createMediaPersist(deps) {
     let write;
     const trial = config.demolitionTrial;
     const tilingRecovery = trial?.route === 'tilingResume' && asset.tilingObjectState !== undefined;
+    if (asset.businessDate !== undefined || single) await checkTrialAsset(asset, actor);
     if (tilingRecovery || ['paintingTrial', 'groutingTrial', 'installationTrial', 'cleaningTrial'].includes(trial?.route)) await assertWriteAdmission(asset, actor);
     try {
-      if (tilingRecovery) {
+      if (tilingRecovery || single) {
         const start = now().getTime();
-        const end = Math.min(Date.parse(asset.expiresAt), trial.evidenceWindow.endsAtMs);
+        // 专项原图已经受控收件；临时投递许可过期不影响窗口内固化这张原图。
+        const end = single ? config.pilotAdmission.stages.endsAtMs
+          : Math.min(Date.parse(asset.expiresAt), trial.evidenceWindow.endsAtMs);
         check(start < end, 'MEDIA_INTENT_EXPIRED', '原上传已到期。');
         const status = await boundaries.postWindowPhoto({ bucket: config.bucket, key: finalPath, bytes: frozen.bytes, start, end });
         check(status === 204, 'FINAL_WRITE_FAILED', '正式照片写入未获确认。');
         write = { fileID: expectedFinalFileID };
       } else {
         write = await boundaries.writeFinal({ cloudPath: finalPath, attemptId,
-          bytes: frozen.bytes, contentType: frozen.snapshot.contentType,
+          bytes: frozen.bytes, contentType: frozen.snapshot.contentType, expiresAt: asset.expiresAt,
           declared: asset.declared, measured, ownerOpenid: asset.ownerOpenid });
       }
     } catch (error) {

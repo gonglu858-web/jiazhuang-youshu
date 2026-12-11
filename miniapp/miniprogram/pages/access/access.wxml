@@ -1,18 +1,18 @@
 <view class="page">
-  <view class="title gap">{{pilotMode ? '试点建档与成员准入' : '微信身份与项目成员'}}</view>
+  <view class="title gap">{{singleDemolition ? '试点拆改验收申请' : pilotMode ? '试点建档与成员准入' : '微信身份与项目成员'}}</view>
   <view wx:if="{{!testEntryAllowed}}" class="card">
     <view class="subtitle">{{pilotMode ? '试点入口不可用' : '测试入口不可用'}}</view>
     <view class="small muted gap">{{testEntryMessage}}</view>
   </view>
   <block wx:if="{{testEntryAllowed}}">
     <view class="card">
-      <view class="badge">{{pilotMode ? '仅开放建档与成员准入' : '云端身份测试 · 仅虚构项目'}}</view>
+      <view wx:if="{{!singleDemolition}}" class="badge">{{pilotMode ? (pilotScheduleEnabled ? '团队项目与施工安排' : '仅开放建档与成员准入') : '云端身份测试 · 仅虚构项目'}}</view>
       <view class="title gap">微信身份与项目成员</view>
       <view class="small muted gap">此页使用当前微信账号。首页的“试用身份”只控制本地示例，不能改变这里的云端权限。</view>
       <button wx:if="{{!pilotMode}}" class="secondary" bindtap="checkTransaction" loading="{{busy}}" disabled="{{busy || transactionReady}}">先检查云端事务（不登记账号）</button>
       <button class="primary" bindtap="identify" loading="{{busy}}" disabled="{{busy || (!pilotMode && !transactionReady)}}">读取本人微信身份</button>
       <view wx:if="{{identified}}" class="gap">{{accountLabel}} · {{isAdmin ? '已授权负责人' : '普通账号'}}</view>
-      <button wx:if="{{identified}}" class="secondary" bindtap="requestNumber" disabled="{{busy}}">获取本人绑定编号</button>
+      <button wx:if="{{identified && !singleDemolition}}" class="secondary" bindtap="requestNumber" disabled="{{busy}}">获取本人绑定编号</button>
       <view wx:if="{{bindingNumber}}" class="readonly gap">绑定编号：<text class="number">{{bindingNumber}}</text><view class="small muted">有效期至 {{bindingExpiresAt}}（UTC）。请本人确认，编号不能自行开通负责人。</view></view>
     </view>
     <view wx:if="{{error}}" class="error">{{error}}</view>
@@ -30,7 +30,7 @@
       <button wx:if="{{pilotMode && pilotListStatus === 'error'}}" class="link" bindtap="loadProjects">重新读取试点项目</button>
       <button wx:elif="{{!pilotMode || pilotListStatus === 'ready'}}" class="link" bindtap="loadProjects">刷新项目列表</button>
     </view>
-    <view wx:if="{{pilotMode && identified && isAdmin && pilotListStatus === 'ready' && pilotCreationStatus === 'available' && !projects.length}}" class="card">
+    <view wx:if="{{!singleDemolition && pilotMode && identified && isAdmin && pilotListStatus === 'ready' && pilotCreationStatus === 'available' && !projects.length}}" class="card">
       <view class="subtitle">负责人：建立试点项目</view>
       <input class="field gap" value="{{pilotName}}" data-field="pilotName" bindinput="input" maxlength="60" placeholder="输入项目名称" />
       <button class="primary" bindtap="createProject" disabled="{{busy || !pilotName}}">创建试点项目</button>
@@ -41,7 +41,7 @@
       <input class="field gap" value="{{projectName}}" data-field="projectName" bindinput="input" maxlength="60" placeholder="以虚构测试开头" />
       <button class="primary" bindtap="createProject" disabled="{{busy || !projectName}}">创建虚构项目</button>
     </view>
-    <view wx:if="{{identified}}" class="card">
+    <view wx:if="{{identified && !singleDemolition}}" class="card">
       <view class="subtitle">只读权限检查</view>
       <view class="small muted gap">直接读取两个既有虚构项目的成员及待核对申请，不发送新增、批准或移出操作。请用已退出的师傅账号检查，四项都应显示“权限拒绝”。</view>
       <button class="secondary" bindtap="checkProjectAccess" loading="{{busy}}" disabled="{{busy || !transactionReady}}">检查原项目和另一测试项目</button>
@@ -140,6 +140,7 @@
       <view wx:if="{{selectedProject.status === 'completed'}}" class="badge">已完工</view>
       <view class="small muted project-id id-text gap">{{selectedProject.id}}</view>
       <view wx:if="{{pilotMode}}" class="small muted">本人岗位 {{selectedProject.roleText}}<text wx:if="{{selectedProject.tradeText}}"> · 工种 {{selectedProject.tradeText}}</text></view>
+      <button wx:if="{{pilotScheduleEnabled}}" class="secondary" bindtap="openPilotSchedule">施工安排</button>
       <button wx:for="{{pilotStages}}" wx:key="name" class="secondary" bindtap="openPilotStage" data-stage="{{item.name}}">{{item.name}} · {{item.label}}</button>
       <view wx:for="{{members}}" wx:key="id" class="member-row">
         <view>{{item.label}} · {{item.roleText}}</view>
